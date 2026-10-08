@@ -19,10 +19,15 @@ router = APIRouter(prefix="/api", tags=["engine"])
 
 @router.get("/health")
 async def health():
+    has_claude = bool(os.environ.get("ANTHROPIC_API_KEY"))
     return {
         "status": "ok",
         "service": "Heaven AI Engine",
-        "model": "Gemini 2.0 Flash",
+        "models": {
+            "scoping_architecture": "Gemini 2.0 Flash",
+            "ui_synthesis": "Claude 3.5 Sonnet" if has_claude else "Gemini 2.0 Flash (fallback)",
+        },
+        "claude_enabled": has_claude,
         "redis": "connected" if ping_redis() else "disconnected",
         "timestamp": time.time(),
     }
