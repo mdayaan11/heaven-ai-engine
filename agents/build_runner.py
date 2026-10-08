@@ -42,13 +42,15 @@ from agents.scaffold_templates import (
 from agents.page_templates import detect_project_type, get_premium_page
 from agents.dynamic_builder import build_dynamic_page
 from services.gemini_service import GeminiService
+from services.claude_service import ClaudeService
 from services.e2b_service import SandboxOrchestrator
 from services.security_scanner import SecurityScannerService
 from services.github_service import GitHubService
 from tasks.build_tasks import push_log, set_build_state, get_scoping_answers
 
-# Module-level reference so _scaffold_content can call Gemini
+# Module-level references — Gemini (fast tasks) + Claude (UI synthesis)
 _current_llm: GeminiService | None = None
+_current_claude: ClaudeService | None = None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -89,11 +91,10 @@ def _scaffold_content(path: str, project_name: str, ep: Optional[ApiEndpoint] = 
     # Layout — critical, app won't render without it
     if p in ("src/app/layout.tsx", "app/layout.tsx"):
         return layout_tsx(project_name)
-    # Page — DYNAMIC: Gemini generates content, template renders layout
+    # Page — Claude generates bespoke unique UI if available, otherwise fallback
     if p in ("src/app/page.tsx", "app/page.tsx"):
-        ptype = detect_project_type(raw_idea) if raw_idea else "business"
-        llm_call = _current_llm._parse_json if _current_llm else None
-        return build_dynamic_page(ptype, project_name, raw_idea, llm_call)
+        # Return None so that the synthesis loop handles page generation via Claude
+        return None
     # Static files that don't need LLM
     if p == ".env.example":
         return env_example()
@@ -276,9 +277,19 @@ def run_scoping(build: BuildState) -> None:
 # Full Pipeline (runs after answers received)
 # ─────────────────────────────────────────────────────────────────────────────
 def run_full_pipeline(build: BuildState) -> None:
-    global _current_llm
+    global _current_llm, _current_claude
     llm = GeminiService(api_key=os.environ["GEMINI_API_KEY"])
-    _current_llm = llm  # Make available to _scaffold_content for dynamic page building
+    _current_llm = llm
+
+    # Claude 3.5 Sonnet — used for all UI/frontend synthesis
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    claude: ClaudeService | None = None
+    if anthropic_key:
+        claude = ClaudeService(api_key=anthropic_key)
+        _current_claude = claude
+    else:
+        _current_claude = None
+
     correction_loops = 0
 
     # ── Feature Agreement ────────────────────
@@ -370,6 +381,12 @@ IMPORTANT: Use Tailwind CSS for styling. Dark theme with gradients. No placehold
         "models.py", "auth.py", "routes.py", ".env.example", "README.md",
     ]
 
+    # Lock a unique layout per project if Claude is available
+    if claude:
+        layout = claude.pick_layout(build.raw_project_idea)
+        _log(build, "SYS_LOG: SYNTHESIZING_CODE",
+             f"🎨 Claude 3.5 Sonnet selected layout strategy: [{layout.upper()}]", LogLevel.INFO)
+
     generated: list[GeneratedFile] = []
     for i, fp in enumerate(files_to_generate):
         try:
@@ -381,7 +398,36 @@ IMPORTANT: Use Tailwind CSS for styling. Dark theme with gradients. No placehold
             if scaffold is not None:
                 generated.append(GeneratedFile(path=fp, content=scaffold, language="typescript"))
                 continue
-            raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated])
+
+            # ── Claude handles UI synthesis ──────────────────────────────────────────
+            if claude and is_nextjs:
+                if fp in ("src/app/page.tsx", "app/page.tsx"):
+                    _log(build, "SYS_LOG: SYNTHESIZING_CODE",
+                         "🤖 Claude 3.5 Sonnet generating bespoke page layout...", LogLevel.SYSTEM)
+                    raw = claude.generate_page(
+                        project_name=agreement.project_name,
+                        idea=build.raw_project_idea,
+                        features=agreement.features,
+                        tech_stack=agreement.tech_stack,
+                        endpoints=[f"{e.method} {e.path}" for e in arch.api_endpoints[:6]],
+                    )
+                elif fp.endswith(".tsx") or (fp.endswith(".ts") and not fp.endswith(".d.ts") and fp not in (
+                    "src/lib/auth.ts", "src/lib/db.ts", "src/lib/utils.ts",
+                    "src/types/index.ts", "src/middleware.ts",
+                )):
+                    raw = claude.generate_component(
+                        path=fp,
+                        project_name=agreement.project_name,
+                        idea=build.raw_project_idea,
+                        context=blueprint_context,
+                    )
+                else:
+                    # Non-UI files (config, API routes) still use Gemini (fast + cheap)
+                    raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated])
+            else:
+                # Gemini fallback when no Claude key
+                raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated])
+
             generated.append(GeneratedFile(
                 path=raw.get("path", fp),
                 content=raw.get("content", f"// auto-generated: {fp}"),
@@ -411,11 +457,13 @@ IMPORTANT: Use Tailwind CSS for styling. Dark theme with gradients. No placehold
         e2b_key = os.environ.get("E2B_API_KEY", "")
         if e2b_key:
             orchestrator = SandboxOrchestrator(e2b_api_key=e2b_key)
+            # Use Claude for self-correction if available, else fall back to Gemini
+            correct_fn = (claude.self_correct if claude else llm.self_correct)
             final_files, runs, build_ok = orchestrator.run_full_synthesis(
                 files=generated,
                 project_type="node" if is_nextjs else "python",
                 on_log=lambda msg: _log(build, "SYS_LOG: RUNNING_QA_TESTS", msg),
-                correct_fn=lambda err, buggy: llm.self_correct(err, buggy),
+                correct_fn=correct_fn,
             )
             correction_loops = orchestrator.correction_loops_used
         else:

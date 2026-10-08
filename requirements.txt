@@ -7,3 +7,4 @@ tenacity
 redis
 sse-starlette
 e2b-code-interpreter
+anthropic
