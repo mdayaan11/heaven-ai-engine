@@ -5,13 +5,28 @@ Uses httpx only — zero extra dependencies.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-MODEL_NAME = "gemini-3.8-flash"
+from services.prompt_utils import (
+    ALLOWED_IMPORTS,
+    DESIGN_BRIEF,
+    RAW_OUTPUT_RULES,
+    extract_code,
+    format_domain_spec,
+    result_dict,
+    spec_display_name,
+    validate_generated,
+)
+
+logger = logging.getLogger("heaven.gemini")
+
+MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -40,67 +55,65 @@ Keep ALL string values SHORT (one line max). No SQL. No Prisma syntax in strings
 Respond ONLY in valid compact JSON — no markdown:
 {"database_tables":[{"table_name":"users","prisma_schema":"model User { id Int @id @default(autoincrement()) email String @unique }","sql_schema":"users(id,email)"}],"api_endpoints":[{"method":"GET","path":"/api/health","description":"Health check","request_body":{},"response_schema":{},"status_codes":[200],"auth_required":false}],"tech_stack_manifest":"Next.js 15 + TypeScript + Tailwind CSS","folder_structure":"src/app/","env_variables_needed":["DATABASE_URL"]}"""
 
-SYNTHESIS_PROMPT = """You are a world-class Senior Full-Stack Developer and UI/UX Designer.
-Generate a COMPLETE, PRODUCTION-READY file. Rules:
-- NO placeholders. NO TODOs. NO "// implement here". Write REAL working code.
-- Add 'use client'; at the top if the component uses useState, useEffect, onClick, or any interactivity.
-- Use Tailwind CSS classes for ALL styling. Make it VISUALLY STUNNING.
-- Use real colors (gradients, dark themes). Real content. Real functionality.
-- For components: Make them interactive with hover effects, transitions.
-- Import only from: react, next/link, next/image, next/dynamic, lucide-react.
+SYNTHESIS_PROMPT = f"""You are a world-class Senior Full-Stack Developer and UI/UX Designer.
+Generate ONE complete, production-ready file for the project described below.
 
-Respond ONLY in valid JSON — no markdown:
-{"path":"src/app/page.tsx","content":"...COMPLETE FILE CONTENT...","language":"typescript"}"""
+RULES
+- NO placeholders, NO TODOs, NO "// implement here". Write real working code.
+- Add 'use client'; at the top of any component that uses hooks or event handlers.
+- Use Tailwind CSS classes for all styling.
+- Import only from: {", ".join(ALLOWED_IMPORTS)}.
+- When a normalized domain specification is supplied it is ground truth: use its exact name and spelling,
+  stats, offerings, sections and location. Write real, domain-specific copy.
 
-PAGE_QUALITY_PROMPT = """You are a world-class UI/UX Developer. Generate src/app/page.tsx.
+For React components (.tsx) also follow this design direction:
+{DESIGN_BRIEF}
 
-YOU MUST generate a COMPLETE, BEAUTIFUL, INTERACTIVE page with ALL of these sections:
-1. Fixed glassmorphism navbar with logo + navigation links
-2. Massive hero section with gradient text, tagline, and CTA buttons
-3. Statistics row (e.g. "12+ Years", "50k+ Customers", "4.9★ Rating")
-4. Feature/service cards grid (3-6 cards) with icons from lucide-react
-5. Testimonials/reviews section with star ratings
-6. Contact or CTA section with a form or action
-7. Footer with links and copyright
+{RAW_OUTPUT_RULES}"""
 
-STYLING RULES:
-- Start with: 'use client';
-- Dark theme: bg-gradient-to-br from-[#0a0a0a] via-[#1a0f2e] to-[#0d0d0d]
-- Cards: bg-white/[0.03] border border-white/[0.06] rounded-2xl
-- Hover: hover:scale-[1.02] hover:border-purple-500/30 transition-all duration-300
-- Gradients on text: bg-gradient-to-r from-amber-400 to-orange-500 bg-clip-text text-transparent
-- Buttons: bg-gradient-to-r from-purple-500 to-pink-600 rounded-full
-- Import icons ONLY from lucide-react
-- Write ALL content inline — real text, real prices, real descriptions
-- Make buttons and tabs interactive with useState
+PAGE_QUALITY_PROMPT = f"""You are a world-class UI/UX Developer and Creative Director.
+Generate src/app/page.tsx — a COMPLETE, bespoke, interactive page for THIS specific client.
 
-DO NOT:
-- Use placeholder text, Lorem ipsum, "Coming Soon", or empty sections
-- Import packages not in package.json (only use: react, lucide-react, next/link, next/dynamic)
-- Use white or light backgrounds
-- Generate less than 100 lines of code
+REQUIRED CONTENT
+1. A navigation pattern that suits the client, with a working mobile menu.
+2. A hero stating the client's real identity (exact name, what they do, where) — not a generic pitch.
+3. The sections listed in the spec's `sections` (if none, the sections this domain truly needs), in a sensible order.
+4. The spec's stats and offerings in a Bento grid, plus at least one interactive pattern
+   (tabs, filters, modal, or accordion) driven by useState.
+5. A contact / enquiry form with client-side validation and a success state.
+6. A footer with real navigation and the client's name.
 
-Respond ONLY in valid JSON:
-{"path":"src/app/page.tsx","content":"COMPLETE_CODE","language":"typescript"}"""
+{DESIGN_BRIEF}
+
+{RAW_OUTPUT_RULES}
+Aim for 250+ lines of high-quality code."""
 
 
 class GeminiService:
     def __init__(self, api_key: str):
         self.api_key = api_key
-        self.client = httpx.Client(timeout=90.0)
+        self.client = httpx.Client(timeout=240.0)
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=2, max=10))
-    def _call(self, system: str, user: str) -> str:
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=2, max=10), reraise=True)
+    def _call_raw(
+        self, system: str, user: str, max_tokens: int = 8192, temperature: float = 0.3
+    ) -> Tuple[str, str]:
+        """Call Gemini. Returns (text, finish_reason)."""
         resp = self.client.post(
             GEMINI_URL,
             params={"key": self.api_key},
             json={
                 "contents": [{"parts": [{"text": f"{system}\n\n---\n\n{user}"}], "role": "user"}],
-                "generationConfig": {"temperature": 0.3, "maxOutputTokens": 8192},
+                "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
             },
         )
         resp.raise_for_status()
-        return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        cand = resp.json()["candidates"][0]
+        text = "".join(part.get("text", "") for part in cand.get("content", {}).get("parts", []))
+        return text, str(cand.get("finishReason", ""))
+
+    def _call(self, system: str, user: str) -> str:
+        return self._call_raw(system, user)[0]
 
     def _fix_json(self, text: str) -> str:
         text = re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=re.MULTILINE)
@@ -272,19 +285,62 @@ class GeminiService:
         raw["api_endpoints"] = normalized
         return raw
 
-    def generate_file(self, path: str, context: str, existing: list) -> Dict:
+    def generate_file(
+        self,
+        path: str,
+        context: str,
+        existing: list,
+        domain_spec: Optional[Dict[str, Any]] = None,
+    ) -> Dict:
+        """Generate one project file as raw source.
+
+        `domain_spec` is the normalize_domain_spec() output. For src/app/page.tsx a failure returns
+        EMPTY content plus an `error` reason (no template is injected here); the caller decides the
+        fallback and logs the reason. Other files fall back to a minimal stub, also with `error` set.
+        """
         done = "\n".join(f"- {f['path']}" for f in existing[:10])
         proj_name = "My App"
         for line in context.split("\n"):
             if line.strip().startswith("PROJECT:"):
                 proj_name = line.split(":", 1)[1].strip()
                 break
-        prompt = PAGE_QUALITY_PROMPT if path in ("src/app/page.tsx", "app/page.tsx") else SYNTHESIS_PROMPT
-        if path in ("src/app/page.tsx", "app/page.tsx"):
-            from agents.scaffold_templates import fallback_page_tsx
-            fallback_content = fallback_page_tsx(proj_name)
-        elif path.endswith("Navbar.tsx") or path.endswith("navbar.tsx"):
-            fallback_content = f"""'use client';
+        proj_name = spec_display_name(domain_spec, proj_name)
+
+        is_page = path in ("src/app/page.tsx", "app/page.tsx")
+        system = PAGE_QUALITY_PROMPT if is_page else SYNTHESIS_PROMPT
+        fallback_content = None if is_page else self._stub_for(path, proj_name)
+
+        user = (
+            f"Generate: {path}\n\n"
+            f"{format_domain_spec(domain_spec)}\n\n"
+            f"Project context:\n{context[:3000]}\n"
+            f"Files already done:\n{done}"
+        )
+        max_tokens = 16384 if path.endswith(".tsx") else 8192
+        temperature = 0.9 if path.endswith(".tsx") else 0.3
+
+        try:
+            text, finish = self._call_raw(system, user, max_tokens=max_tokens, temperature=temperature)
+        except Exception as exc:  # noqa: BLE001
+            reason = f"Gemini API call failed: {type(exc).__name__}: {str(exc)[:200]}"
+            logger.error("generate %s: %s", path, reason)
+            return result_dict(path, fallback_content or "", error=reason)
+
+        code = extract_code(text, path)
+        if finish == "MAX_TOKENS":
+            reason: Optional[str] = f"output truncated at maxOutputTokens={max_tokens}"
+        else:
+            reason = validate_generated(path, code)
+        if reason:
+            logger.error("generate %s: %s", path, reason)
+            return result_dict(path, fallback_content or "", error=reason)
+        return result_dict(path, code)
+
+    @staticmethod
+    def _stub_for(path: str, proj_name: str) -> str:
+        """Minimal last-resort content for non-page files when generation fails."""
+        if path.endswith("Navbar.tsx") or path.endswith("navbar.tsx"):
+            return f"""'use client';
 import {{ Menu, X }} from 'lucide-react';
 import {{ useState }} from 'react';
 
@@ -293,15 +349,8 @@ export default function Navbar() {{
   return (
     <nav className="fixed top-0 w-full z-50 backdrop-blur-xl bg-black/30 border-b border-white/10">
       <div className="max-w-7xl mx-auto px-6 py-4 flex justify-between items-center">
-        <h1 className="text-xl font-bold bg-gradient-to-r from-purple-400 to-pink-500 bg-clip-text text-transparent">
-          {proj_name}
-        </h1>
-        <div className="hidden md:flex gap-6 text-sm text-gray-300">
-          <a href="#" className="hover:text-white transition-colors">Home</a>
-          <a href="#about" className="hover:text-white transition-colors">About</a>
-          <a href="#contact" className="hover:text-white transition-colors">Contact</a>
-        </div>
-        <button onClick={{() => setOpen(!open)}} className="md:hidden text-white">
+        <span className="text-xl font-bold text-white">{proj_name}</span>
+        <button onClick={{() => setOpen(!open)}} aria-label="Toggle menu" className="md:hidden text-white">
           {{open ? <X /> : <Menu />}}
         </button>
       </div>
@@ -309,31 +358,24 @@ export default function Navbar() {{
   );
 }}
 """
-        elif path.endswith(".tsx"):
+        if path.endswith(".tsx"):
             name = path.split("/")[-1].replace(".tsx", "").replace("-", " ").title().replace(" ", "")
-            fallback_content = f"""'use client';
+            return f"""'use client';
 export default function {name}() {{
   return (
     <section className="py-16 px-6">
       <div className="max-w-7xl mx-auto">
         <h2 className="text-3xl font-bold text-white mb-4">{name}</h2>
-        <p className="text-gray-400">Content section</p>
       </div>
     </section>
   );
 }}
 """
-        elif path.endswith(".ts") and not path.endswith(".d.ts"):
-            fallback_content = "// auto-generated\nexport {};"
-        elif path.endswith(".css"):
-            fallback_content = "/* auto-generated */"
-        else:
-            fallback_content = f"// auto-generated: {path}"
-        return self._parse_json(
-            prompt,
-            f"Generate: {path}\nProject context:\n{context[:2000]}\nFiles already done:\n{done}",
-            {"path": path, "content": fallback_content, "language": "typescript"}
-        )
+        if path.endswith(".ts") and not path.endswith(".d.ts"):
+            return "// auto-generated\nexport {};"
+        if path.endswith(".css"):
+            return "/* auto-generated */"
+        return f"// auto-generated: {path}"
 
     def self_correct(self, error: str, buggy: Dict) -> Dict:
         return self._parse_json(

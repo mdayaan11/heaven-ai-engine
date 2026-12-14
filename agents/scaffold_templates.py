@@ -104,23 +104,70 @@ def is_valid_route_module(content: str) -> bool:
         )
     )
 
+_FENCE_BLOCK_RE = re.compile(
+    r"```[ \t]*(?:tsx|typescript|ts|jsx|javascript|js|css|json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```",
+    re.IGNORECASE,
+)
+_FENCE_OPEN_RE = re.compile(
+    r"^\s*```[ \t]*(?:tsx|typescript|ts|jsx|javascript|js|css|json)?[ \t]*\r?\n",
+    re.IGNORECASE,
+)
+
+
+def strip_code_fences(content: str) -> str:
+    """Remove markdown code fences that LLMs sometimes wrap around source files.
+
+    Handles ```tsx ... ```, a bare ``` ... ```, prose before/after the block, and a
+    truncated response whose closing fence is missing. Content without fences is
+    returned unchanged (apart from outer whitespace).
+    """
+    if not content:
+        return ""
+    text = content.strip()
+    if "```" not in text:
+        return text
+    blocks = _FENCE_BLOCK_RE.findall(text)
+    if blocks:
+        # The real file is by far the longest fenced block.
+        return max(blocks, key=len).strip()
+    # Opening fence with no closing fence (cut-off output): drop just the opener.
+    return _FENCE_OPEN_RE.sub("", text, count=1).strip()
+
+
 def is_valid_ts(content: str) -> bool:
+    """A .ts file is acceptable when it is non-empty source with no stray fences.
+
+    Brace counting was removed on purpose: template literals, regex literals,
+    strings and JSX expressions legitimately contain unbalanced `{` / `}`.
+    """
     if not content or not content.strip():
         return False
     stripped = content.strip()
-    if stripped.startswith("```"):
-        return False
-    return stripped.count("{") == stripped.count("}")
+    return not (stripped.startswith("```") or stripped.endswith("```"))
+
+
+_COMPONENT_EXPORT_RE = re.compile(
+    r"\bexport\s+default\b"
+    r"|\bexport\s+(?:async\s+)?(?:function|const|class)\s+[A-Z]\w*"
+    r"|\bexport\s*\{[^}]*\}"
+)
+# JSX opens a tag at the start of a line or right after `return`, `=>`, `(`, `&&`, `?`, `:`.
+# Generics such as `useState<string>` or `Array<T>` never match because a word char precedes `<`.
+_JSX_RE = re.compile(r"(?m)(?:^[ \t]*|(?:\breturn|=>|\(|&&|\?|:)[ \t\r\n]*)<(?:[A-Za-z][\w.]*|>)")
+
 
 def is_valid_tsx(content: str) -> bool:
-    if not is_valid_ts(content):
+    """True when `content` looks like a real React component module.
+
+    Strips markdown fences first, then requires a default/named component export
+    and JSX markup. It intentionally does not count braces.
+    """
+    code = strip_code_fences(content)
+    if not code:
         return False
-    return bool(
-        re.search(
-            r"\bexport\s+(?:default\s+)?(?:function|const)\b|\breturn\s*\(\s*<",
-            content,
-        )
-    )
+    if not _COMPONENT_EXPORT_RE.search(code):
+        return False
+    return bool(_JSX_RE.search(code))
 
 def detect_imports(files: list) -> Tuple[Dict[str, str], Dict[str, str]]:
     found_deps: Dict[str, str] = {}

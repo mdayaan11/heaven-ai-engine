@@ -6,10 +6,11 @@ Uses Gemini + E2B + GitHub.
 Every possible crash point is wrapped in try/except with sensible fallbacks.
 """
 from __future__ import annotations
+import logging
 import os
 import time
 import threading
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from models.schemas import (
     BuildPhase, BuildState, LogEntry, LogLevel,
     ScopingResult, FeatureAgreement, ArchitectureBlueprint,
@@ -34,13 +35,14 @@ from agents.scaffold_templates import (
     prisma_schema,
     readme_md,
     route_handler,
+    strip_code_fences,
     tailwind_config,
     tsconfig_json,
     types_index_ts,
     utils_ts,
 )
-from agents.page_templates import detect_project_type, get_premium_page
-from agents.dynamic_builder import build_dynamic_page
+from agents.page_templates import detect_project_type
+from agents.dynamic_builder import default_content, normalize_domain_spec, render_structured_page
 from services.gemini_service import GeminiService
 from services.claude_service import ClaudeService
 from services.e2b_service import SandboxOrchestrator
@@ -48,17 +50,22 @@ from services.security_scanner import SecurityScannerService
 from services.github_service import GitHubService
 from tasks.build_tasks import push_log, set_build_state, get_scoping_answers
 
+logger = logging.getLogger("heaven.build")
+
 # Module-level references — Gemini (fast tasks) + Claude (UI synthesis)
 _current_llm: GeminiService | None = None
 _current_claude: ClaudeService | None = None
 
+PAGE_PATHS = ("src/app/page.tsx", "app/page.tsx")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Scaffolding: hardcoded files that Gemini must NEVER generate
+# Scaffolding: hardcoded NON-UI infrastructure files the LLM must never generate.
+# UI files (src/app/page.tsx, components) are NEVER scaffolded: they always flow
+# through claude.generate_page/generate_component or llm.generate_file.
 # ─────────────────────────────────────────────────────────────────────────────
 def _scaffold_content(path: str, project_name: str, ep: Optional[ApiEndpoint] = None, raw_idea: str = "") -> Optional[str]:
-    """Return hardcoded content for critical files. Returns None if Gemini should generate it."""
-    global _current_llm
+    """Return hardcoded content for infrastructure files. Returns None if the LLM should generate it."""
     p = path.lower()
     # Config files
     if p == "package.json":
@@ -91,17 +98,7 @@ def _scaffold_content(path: str, project_name: str, ep: Optional[ApiEndpoint] = 
     # Layout — critical, app won't render without it
     if p in ("src/app/layout.tsx", "app/layout.tsx"):
         return layout_tsx(project_name)
-    # Page — use dynamic builder when LLM is active, otherwise let synthesis loop handle it
-    if p in ("src/app/page.tsx", "app/page.tsx"):
-        if _current_llm is not None:
-            ptype = detect_project_type(raw_idea or project_name)
-            return build_dynamic_page(
-                project_type=ptype,
-                project_name=project_name,
-                raw_idea=raw_idea,
-                llm_call=_current_llm._parse_json,
-            )
-        return None
+    # NOTE: src/app/page.tsx is deliberately NOT handled here — returning None sends it to the LLM.
     # Static files that don't need LLM
     if p == ".env.example":
         return env_example()
@@ -144,12 +141,35 @@ def _sanitize_generated_files(
     files: list[GeneratedFile],
     project_name: str,
     endpoints_by_route: dict[str, ApiEndpoint],
+    domain_spec: Optional[Dict[str, Any]] = None,
+    fallback_reasons: Optional[Dict[str, str]] = None,
+    log: Optional[Callable[[str], None]] = None,
 ) -> list[GeneratedFile]:
-    """Final pass — fix any broken files before pushing to GitHub."""
+    """Final pass — fix any broken files before pushing to GitHub.
+
+    AI-written .ts/.tsx files are kept as written once accidental ``` fences are stripped.
+    page.tsx falls back to render_structured_page(domain_spec) ONLY when the LLM call raised, or
+    returned empty / non-JSX text; the exact reason is logged. `fallback_reasons` maps a path to
+    the reason the generation step already recorded (exception text, API error, truncation...).
+    """
+    reasons = fallback_reasons or {}
+
+    def _note(message: str) -> None:
+        logger.warning(message)
+        if log:
+            try:
+                log(message)
+            except Exception:  # noqa: BLE001 - logging must never break the build
+                pass
+
     sanitized: list[GeneratedFile] = []
     for f in files:
         content = f.content
         path = f.path
+
+        # AI output sometimes arrives wrapped in ```tsx ... ``` — unwrap before validating.
+        if path.endswith((".ts", ".tsx")):
+            content = strip_code_fences(content)
 
         # package.json must be valid JSON with deps
         if path == "package.json" and not is_valid_package_json(content):
@@ -167,12 +187,28 @@ def _sanitize_generated_files(
 
         # .ts files must NOT contain JSX
         elif path.endswith(".ts") and not path.endswith(".d.ts") and not is_valid_ts(content):
-            # Replace with safe fallback
+            _note(f"{path}: replaced with empty module — generated .ts was empty or malformed")
             content = "// auto-generated\nexport {};"
 
-        # .tsx files must have valid exports
+        # .tsx files must be real React components (export + JSX)
         elif path.endswith(".tsx") and not is_valid_tsx(content):
-            content = f"export default function Component() {{ return <div className=\"p-8 text-white\">Loading {path.split('/')[-1]}...</div>; }}"
+            if path in PAGE_PATHS:
+                reason = reasons.get(path) or (
+                    "LLM returned empty content" if not content.strip()
+                    else "LLM output has no React component export or no JSX markup"
+                )
+                spec = domain_spec or default_content(project_name, "")
+                _note(f"FALLBACK {path} -> render_structured_page(spec): {reason}")
+                content = render_structured_page(spec)
+            else:
+                reason = reasons.get(path) or (
+                    "empty content" if not content.strip() else "no component export or no JSX markup"
+                )
+                _note(f"{path}: replaced with placeholder component — {reason}")
+                content = (
+                    "export default function Component() { "
+                    f"return <div className=\"p-8\">{path.split('/')[-1]}</div>; }}"
+                )
 
         sanitized.append(GeneratedFile(path=path, content=content, language=f.language))
     return sanitized
@@ -361,13 +397,31 @@ def run_full_pipeline(build: BuildState) -> None:
     agreement = build.feature_agreement
     is_nextjs = "next" in agreement.tech_stack.lower()
 
+    # Normalized domain spec: exact brand name (typos fixed), sections, stats, offerings, location,
+    # palette. Fed to every LLM generation call; also the input of the last-resort fallback page.
+    ptype = detect_project_type(build.raw_project_idea or agreement.project_name)
+    domain_spec = normalize_domain_spec(
+        build.raw_project_idea,
+        agreement.project_name,
+        ptype,
+        agreement.features,
+        llm_call=llm._parse_json,
+    )
+    site_name = str(domain_spec.get("brand_name") or agreement.project_name)
+    if domain_spec.get("_error"):
+        _log(build, "SYS_LOG: SYNTHESIZING_CODE",
+             f"⚠ Domain spec normalization failed, using defaults: {domain_spec['_error']}", LogLevel.WARNING)
+    else:
+        _log(build, "SYS_LOG: SYNTHESIZING_CODE",
+             f"🧭 Domain spec ready: {site_name} · {domain_spec.get('domain_type') or ptype}", LogLevel.INFO)
+
     blueprint_context = f"""
-PROJECT: {agreement.project_name}
+PROJECT: {site_name}
 TECH STACK: {agreement.tech_stack}
 FEATURES: {chr(10).join(f'- {f}' for f in agreement.features)}
 DB SCHEMA: {chr(10).join(t.prisma_schema for t in arch.database_tables)}
 API ENDPOINTS: {chr(10).join(f'{e.method} {e.path}' for e in arch.api_endpoints)}
-IMPORTANT: Use Tailwind CSS for styling. Dark theme with gradients. No placeholders.
+IMPORTANT: Use Tailwind CSS for styling. Choose a palette that fits the domain. No placeholders.
 """
 
     api_endpoints = arch.api_endpoints[:6]
@@ -392,14 +446,15 @@ IMPORTANT: Use Tailwind CSS for styling. Dark theme with gradients. No placehold
     if claude:
         layout = claude.pick_layout(build.raw_project_idea)
         _log(build, "SYS_LOG: SYNTHESIZING_CODE",
-             f"🎨 Claude 3.5 Sonnet selected layout strategy: [{layout.upper()}]", LogLevel.INFO)
+             f"🎨 Claude selected layout strategy: [{layout.upper()}]", LogLevel.INFO)
 
     generated: list[GeneratedFile] = []
+    generation_errors: dict[str, str] = {}  # path -> exact reason the LLM step failed
     for i, fp in enumerate(files_to_generate):
         try:
             _log(build, "SYS_LOG: SYNTHESIZING_CODE",
                  f"Writing {fp} ({i+1}/{len(files_to_generate)})...")
-            scaffold = _scaffold_content(fp, agreement.project_name,
+            scaffold = _scaffold_content(fp, site_name,
                                          endpoints_by_route.get(fp) if is_nextjs else None,
                                          raw_idea=build.raw_project_idea)
             if scaffold is not None:
@@ -408,46 +463,71 @@ IMPORTANT: Use Tailwind CSS for styling. Dark theme with gradients. No placehold
 
             # ── Claude handles UI synthesis ──────────────────────────────────────────
             if claude and is_nextjs:
-                if fp in ("src/app/page.tsx", "app/page.tsx"):
+                if fp in PAGE_PATHS:
                     _log(build, "SYS_LOG: SYNTHESIZING_CODE",
-                         "🤖 Claude 3.5 Sonnet generating bespoke page layout...", LogLevel.SYSTEM)
+                         "🤖 Claude generating bespoke page layout...", LogLevel.SYSTEM)
                     raw = claude.generate_page(
-                        project_name=agreement.project_name,
+                        project_name=site_name,
                         idea=build.raw_project_idea,
                         features=agreement.features,
                         tech_stack=agreement.tech_stack,
                         endpoints=[f"{e.method} {e.path}" for e in arch.api_endpoints[:6]],
+                        domain_spec=domain_spec,
                     )
+                    if raw.get("error"):
+                        _log(build, "SYS_LOG: SYNTHESIZING_CODE",
+                             f"⚠ Claude page generation failed ({str(raw['error'])[:160]}); retrying with Gemini",
+                             LogLevel.WARNING)
+                        raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated],
+                                                domain_spec=domain_spec)
                 elif fp.endswith(".tsx") or (fp.endswith(".ts") and not fp.endswith(".d.ts") and fp not in (
                     "src/lib/auth.ts", "src/lib/db.ts", "src/lib/utils.ts",
                     "src/types/index.ts", "src/middleware.ts",
                 )):
                     raw = claude.generate_component(
                         path=fp,
-                        project_name=agreement.project_name,
+                        project_name=site_name,
                         idea=build.raw_project_idea,
                         context=blueprint_context,
+                        domain_spec=domain_spec,
                     )
                 else:
                     # Non-UI files (config, API routes) still use Gemini (fast + cheap)
-                    raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated])
+                    raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated],
+                                            domain_spec=domain_spec)
             else:
-                # Gemini fallback when no Claude key
-                raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated])
+                # Gemini path when there is no Claude key (also generates page.tsx)
+                raw = llm.generate_file(fp, blueprint_context, [f.model_dump() for f in generated],
+                                        domain_spec=domain_spec)
 
+            err = raw.get("error")
+            if err:
+                generation_errors[fp] = str(err)
+                _log(build, "SYS_LOG: SYNTHESIZING_CODE",
+                     f"⚠ LLM could not generate {fp}: {str(err)[:200]}", LogLevel.WARNING)
             generated.append(GeneratedFile(
                 path=raw.get("path", fp),
                 content=raw.get("content", f"// auto-generated: {fp}"),
                 language=raw.get("language", "typescript"),
             ))
         except Exception as e:
+            reason = f"generation raised {type(e).__name__}: {str(e)[:200]}"
             _log(build, "SYS_LOG: SYNTHESIZING_CODE",
                  f"⚠ Skipped {fp}: {str(e)[:80]}", LogLevel.WARNING)
+            if fp in PAGE_PATHS:
+                # Keep a slot for the page so the sanitizer can log the reason and fall back.
+                generation_errors[fp] = reason
+                generated.append(GeneratedFile(path=fp, content="", language="typescript"))
 
     if is_nextjs:
-        generated = _inject_package_json(generated, agreement.project_name)
-        generated = _ensure_required_files(generated, agreement.project_name)
-        generated = _sanitize_generated_files(generated, agreement.project_name, endpoints_by_route)
+        generated = _inject_package_json(generated, site_name)
+        generated = _ensure_required_files(generated, site_name)
+        generated = _sanitize_generated_files(
+            generated, site_name, endpoints_by_route,
+            domain_spec=domain_spec,
+            fallback_reasons=generation_errors,
+            log=lambda msg: _log(build, "SYS_LOG: SYNTHESIZING_CODE", f"⚠ {msg}", LogLevel.WARNING),
+        )
 
     _log(build, "SYS_LOG: SYNTHESIZING_CODE",
          f"✅ {len(generated)} files generated.", LogLevel.SUCCESS)

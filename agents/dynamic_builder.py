@@ -1,46 +1,68 @@
 """
-Heaven AI — Dynamic Page Builder with Prompt Normalizer
-Normalizes raw prompts into clean structured briefs and renders high-contrast TSX.
+Heaven AI — Domain Spec Normalizer + last-resort structured page renderer.
+
+`normalize_domain_spec()` turns a raw user prompt into a clean, domain-specific brief
+(exact brand/institution name with corrected spelling, sections, stats, offerings,
+location, palette). That spec is passed to Claude / Gemini so they can design a bespoke
+page, and `render_structured_page()` can render it as an emergency fallback when the
+LLM call fails. The renderer is NOT the primary page path.
 """
 from __future__ import annotations
 import json
+import logging
 import re
-from typing import Any, Dict
+from typing import Any, Callable, Dict, List, Optional
+
+logger = logging.getLogger("heaven.spec")
 
 
-NORMALIZER_PROMPT = """You are a Prompt Normalizer and Content Strategist for web generation.
-Convert a raw user prompt into a clean, structured JSON brief.
+DOMAIN_SPEC_PROMPT = """You are a Prompt Normalizer and Domain Content Strategist for website generation.
+Convert a raw user prompt into a precise, domain-specific JSON brief that a designer will build from.
 
 STRICT RULES:
-1. Never copy raw technical prompt instructions (like "Build a clean, responsive single-page website...") as the brand_name or headline.
-2. Never start hero_headline with "Welcome to" and never include trailing commas.
-3. Keep hero_headline punchy (4-8 words) and hero_subheadline to 1-2 clear sentences.
-4. Provide 3 high-value cards/highlights tailored to the actual subject (no fake stats like "12+ Years" or fake client names).
-5. Use high-contrast dark text (text-slate-950) on bright accent buttons so text is always readable.
+1. brand_name = the EXACT institution / business / person name the user gave, with obvious typos
+   corrected and proper capitalisation (e.g. "heven public scool" -> "Heaven Public School").
+   Never invent a different name. If no name was given, use the candidate name provided.
+   Never copy instruction text ("Build a clean, responsive website...") into any field.
+2. Identify the real domain (school, hospital, restaurant, law firm, gym, portfolio, ...) and write
+   everything in that domain's vocabulary. NO generic SaaS wording such as "Structured Interfaces
+   Built for Clarity", "Core capabilities", "Key Highlights", "Get Started", "Lorem ipsum".
+3. location = only a place the user mentioned, else "". Do not invent addresses or phone numbers.
+4. stats = 3-4 items that are either numbers the user supplied or factual, non-boastful domain facts
+   (e.g. "Classes Nursery-XII", "Mon-Sat 8:00-14:00"). Never fabricate awards, years in business,
+   client counts or ratings.
+5. offerings = 4-6 concrete programs / products / services typical for this exact domain.
+6. sections = the 5-7 page sections this domain needs, in order, each with a purpose.
+7. accent_hex = one palette-defining colour that suits the domain (6-digit hex).
+8. hero_headline: 4-9 words, specific to the domain, never starts with "Welcome to".
 
 Respond ONLY in valid JSON — no markdown:
 {
-  "brand_name": "Clean Brand or Entity Name",
-  "hero_headline": "Clear Value-Driven Headline",
-  "hero_subheadline": "Concise 1-2 sentence overview tailored to the request.",
-  "primary_cta": "Get Started",
-  "secondary_cta": "Explore Highlights",
+  "brand_name": "Exact Name",
+  "name_corrected_from": "name as typed by the user, or empty if no correction was needed",
+  "domain_type": "e.g. school",
+  "tagline": "short domain-specific tagline",
+  "audience": "who the site is for",
+  "location": "",
+  "tone": "e.g. warm, trustworthy, academic",
   "accent_hex": "#F59E0B",
-  "highlights": [
-    {"title": "Highlight One", "desc": "Concrete benefit or capability.", "tag": "Core"},
-    {"title": "Highlight Two", "desc": "Concrete benefit or capability.", "tag": "Design"},
-    {"title": "Highlight Three", "desc": "Concrete benefit or capability.", "tag": "Reliability"}
-  ],
-  "about_title": "How It Works",
-  "about_summary": "Clear explanation of the structure and workflow.",
-  "takeaways": [
-    "Responsive layout across mobile, tablet, and desktop with zero horizontal overflow",
-    "Semantic structure with clear visual hierarchy and accessible contrast",
-    "Interactive inquiry workflow with immediate client-side validation"
-  ],
-  "contact_title": "Send an Inquiry",
-  "contact_subtitle": "Share your details and requirements below."
+  "palette_hint": "e.g. deep green + warm ivory + saffron",
+  "sections": [{"id": "programs", "title": "Programs", "purpose": "what this section does"}],
+  "stats": [{"value": "Nursery-XII", "label": "Classes offered"}],
+  "offerings": [{"title": "Primary Wing", "desc": "one concrete sentence", "tag": "Classes I-V"}],
+  "hero_headline": "...",
+  "hero_subheadline": "1-2 concrete sentences",
+  "primary_cta": "domain-specific action, e.g. Enquire About Admission",
+  "secondary_cta": "domain-specific secondary action",
+  "about_title": "...",
+  "about_summary": "2-3 concrete sentences",
+  "takeaways": ["3-4 short domain-specific points"],
+  "contact_title": "...",
+  "contact_subtitle": "..."
 }"""
+
+# Backwards-compatible alias for older imports.
+NORMALIZER_PROMPT = DOMAIN_SPEC_PROMPT
 
 
 def _clean_text(val: str, fallback: str) -> str:
@@ -52,60 +74,75 @@ def _clean_text(val: str, fallback: str) -> str:
     return cleaned
 
 
+_COMMAND_PREFIX_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:build|make|create|design|generate|develop|code)\s+(?:me\s+)?(?:an?\s+|the\s+)?",
+    re.IGNORECASE,
+)
+
+
+def _summarize_idea(idea: str, brand: str) -> str:
+    """One plain sentence derived from the user's own words (emergency fallback only)."""
+    text = _COMMAND_PREFIX_RE.sub("", (idea or "").strip())
+    text = re.sub(r"\s+", " ", text).strip(" .,")
+    if len(text) < 12:
+        return f"The official website of {brand}."
+    text = text[0].upper() + text[1:]
+    return (text[:157] + "...") if len(text) > 160 else text + "."
+
+
 def default_content(project_name: str, idea: str) -> Dict[str, Any]:
-    clean_brand = _clean_text(project_name, "Aether Studio")
+    """Emergency-fallback content. Only reached when no LLM spec is available."""
+    clean_brand = _clean_text(project_name, "Heaven Project")
     return {
         "brand_name": clean_brand,
-        "hero_headline": "Structured Interfaces Built for Clarity",
-        "hero_subheadline": "Responsive layouts, clear hierarchy, and interactive workflows designed for every screen size.",
-        "primary_cta": "Get Started",
+        "domain_type": "",
+        "tagline": "",
+        "audience": "",
+        "location": "",
+        "tone": "",
+        "palette_hint": "",
+        "sections": [],
+        "stats": [],
+        "offerings": [],
+        "hero_headline": clean_brand,
+        "hero_subheadline": _summarize_idea(idea, clean_brand),
+        "primary_cta": "Contact Us",
         "secondary_cta": "Learn More",
         "accent_hex": "#F59E0B",
         "highlights": [
-            {
-                "title": "Responsive Layout",
-                "desc": "Adapts cleanly across mobile, tablet, and desktop viewports with zero horizontal overflow.",
-                "tag": "Layout",
-            },
-            {
-                "title": "Clear Visual Hierarchy",
-                "desc": "Balanced typography, spacing, and high-contrast surfaces keep key actions easy to scan.",
-                "tag": "UI/UX",
-            },
-            {
-                "title": "Interactive Workflows",
-                "desc": "Mobile navigation toggles, smooth anchor scrolling, and validated forms ready out of the box.",
-                "tag": "Interactive",
-            },
+            {"title": "About", "desc": f"Find out more about {clean_brand}.", "tag": "Overview"},
+            {"title": "Services", "desc": f"What {clean_brand} offers its visitors.", "tag": "Offerings"},
+            {"title": "Contact", "desc": f"Send {clean_brand} a message using the form below.", "tag": "Reach out"},
         ],
-        "about_title": "How It Works",
-        "about_summary": f"{clean_brand} organizes information into focused sections so visitors can explore highlights and reach out without friction.",
+        "highlights_subtitle": "",
+        "about_title": f"About {clean_brand}",
+        "about_summary": _summarize_idea(idea, clean_brand),
         "takeaways": [
-            "Clean navigation with mobile drawer toggle and smooth section anchors",
-            "Three-column highlight grid with subtle hover transitions and crisp spacing",
-            "Client-validated contact form with instant confirmation feedback",
+            "Clear navigation with a mobile menu and smooth section anchors",
+            "Responsive layout for phones, tablets and desktops",
+            "Contact form with instant validation and confirmation",
         ],
-        "contact_title": "Contact & Inquiry",
-        "contact_subtitle": "Send a note with your name, email, and project details.",
+        "contact_title": f"Contact {clean_brand}",
+        "contact_subtitle": "Send a note with your name, email, and details.",
     }
 
 
 def render_structured_page(c: Dict[str, Any]) -> str:
-    brand = _clean_text(c.get("brand_name", ""), "Aether Studio").replace("'", "\\'")
-    headline = _clean_text(c.get("hero_headline", ""), "Structured Interfaces Built for Clarity").replace("'", "\\'")
-    subheadline = _clean_text(
-        c.get("hero_subheadline", ""),
-        "Responsive layouts, clear hierarchy, and interactive workflows designed for every screen size.",
-    ).replace("'", "\\'")
-    primary_cta = _clean_text(c.get("primary_cta", ""), "Get Started").replace("'", "\\'")
+    brand = _clean_text(c.get("brand_name", ""), "Heaven Project").replace("'", "\\'")
+    headline = _clean_text(c.get("hero_headline", ""), brand).replace("'", "\\'")
+    subheadline = _clean_text(c.get("hero_subheadline", ""), "").replace("'", "\\'")
+    primary_cta = _clean_text(c.get("primary_cta", ""), "Contact Us").replace("'", "\\'")
     secondary_cta = _clean_text(c.get("secondary_cta", ""), "Learn More").replace("'", "\\'")
     accent = c.get("accent_hex", "#F59E0B")
     if not isinstance(accent, str) or not re.match(r"^#[0-9A-Fa-f]{6}$", accent):
         accent = "#F59E0B"
 
-    highlights_json = json.dumps(c.get("highlights", [])[:3])
+    highlights_list = c.get("highlights") or c.get("offerings") or []
+    highlights_json = json.dumps(highlights_list[:6])
+    highlights_title = _clean_text(c.get("highlights_title", ""), "What We Offer").replace("'", "\\'")
+    highlights_subtitle = _clean_text(c.get("highlights_subtitle", ""), "").replace("'", "\\'")
     takeaways_json = json.dumps(c.get("takeaways", [])[:4])
-    about_title = _clean_text(c.get("about_title", ""), "How It Works").replace("'", "\\'")
+    about_title = _clean_text(c.get("about_title", ""), "About").replace("'", "\\'")
     about_summary = _clean_text(c.get("about_summary", ""), "").replace("'", "\\'")
     contact_title = _clean_text(c.get("contact_title", ""), "Contact & Inquiry").replace("'", "\\'")
     contact_subtitle = _clean_text(c.get("contact_subtitle", ""), "").replace("'", "\\'")
@@ -199,8 +236,8 @@ export default function Home() {{
         <section id="highlights" className="py-20 px-4 sm:px-6">
           <div className="max-w-6xl mx-auto">
             <div className="mb-12">
-              <h2 className="text-2xl sm:text-4xl font-bold text-white mb-2">Key Highlights</h2>
-              <p className="text-slate-400">Core capabilities structured for speed, clarity, and responsiveness.</p>
+              <h2 className="text-2xl sm:text-4xl font-bold text-white mb-2">{highlights_title}</h2>
+              <p className="text-slate-400">{highlights_subtitle}</p>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {{HIGHLIGHTS.map((item: any, idx: number) => (
@@ -324,24 +361,79 @@ export default function Home() {{
 """
 
 
+_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _as_list_of_dicts(val: Any, limit: int) -> List[Dict[str, Any]]:
+    if not isinstance(val, list):
+        return []
+    return [x for x in val if isinstance(x, dict)][:limit]
+
+
+def normalize_domain_spec(
+    raw_idea: str,
+    project_name: str,
+    project_type: str = "business",
+    features: Optional[List[str]] = None,
+    llm_call: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Turn a raw prompt into a validated, domain-specific spec dict.
+
+    Always returns a usable dict. The LLM (if given) overrides the defaults field by
+    field; malformed fields are ignored rather than trusted. The result carries
+    `_source` ("llm" or "default") and `_error` (reason when the LLM step failed).
+    """
+    spec = default_content(project_name, raw_idea)
+    spec["domain_type"] = project_type if project_type and project_type != "business" else ""
+    spec["_source"] = "default"
+    llm_set_highlights = False
+    if llm_call:
+        feat_line = "; ".join(features[:8]) if features else ""
+        try:
+            normalized = llm_call(
+                DOMAIN_SPEC_PROMPT,
+                f"Raw prompt: {raw_idea}\nCandidate name: {project_name}\n"
+                f"Detected type: {project_type}\nPlanned features: {feat_line}",
+                None,
+            )
+            if not isinstance(normalized, dict):
+                raise ValueError(f"normalizer returned {type(normalized).__name__}, expected dict")
+            for key, val in normalized.items():
+                if val is None or val == "":
+                    continue
+                if key in ("sections", "stats", "offerings", "highlights"):
+                    items = _as_list_of_dicts(val, 8)
+                    if items:
+                        spec[key] = items
+                        llm_set_highlights = llm_set_highlights or key == "highlights"
+                elif key == "takeaways":
+                    if isinstance(val, list) and all(isinstance(t, str) for t in val) and val:
+                        spec[key] = val[:5]
+                elif key == "accent_hex":
+                    if isinstance(val, str) and _HEX_RE.match(val):
+                        spec[key] = val
+                elif isinstance(val, str):
+                    spec[key] = val.strip()
+            spec["_source"] = "llm"
+        except Exception as exc:  # noqa: BLE001 - spec must never break the build
+            spec["_error"] = f"{type(exc).__name__}: {exc}"
+            logger.warning("normalize_domain_spec: LLM normalization failed (%s); using defaults", spec["_error"])
+
+    spec["brand_name"] = _clean_text(spec.get("brand_name", ""), _clean_text(project_name, "Heaven Project"))
+    if spec.get("offerings") and not llm_set_highlights:
+        spec["highlights"] = [
+            {"title": o.get("title", ""), "desc": o.get("desc", ""), "tag": o.get("tag", "")}
+            for o in spec["offerings"][:6]
+        ]
+    return spec
+
+
 def build_dynamic_page(
     project_type: str,
     project_name: str,
     raw_idea: str,
     llm_call: Any = None,
 ) -> str:
-    content = default_content(project_name, raw_idea)
-    if llm_call:
-        try:
-            normalized = llm_call(
-                NORMALIZER_PROMPT,
-                f"Raw prompt: {raw_idea}\nCandidate name: {project_name}\nDetected type: {project_type}",
-                default_content(project_name, raw_idea),
-            )
-            if isinstance(normalized, dict):
-                content.update({k: v for k, v in normalized.items() if v is not None})
-        except Exception:
-            content = default_content(project_name, raw_idea)
-
-    content["brand_name"] = _clean_text(content.get("brand_name", ""), _clean_text(project_name, "Aether Studio"))
-    return render_structured_page(content)
+    """Render the structured emergency-fallback page. Not used as the primary page path."""
+    spec = normalize_domain_spec(raw_idea, project_name, project_type, llm_call=llm_call)
+    return render_structured_page(spec)

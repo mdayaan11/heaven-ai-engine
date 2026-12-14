@@ -5,15 +5,31 @@ Claude handles ALL frontend synthesis — Gemini does fast tasks (scoping, archi
 """
 from __future__ import annotations
 import json
+import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from services.prompt_utils import (
+    ALLOWED_IMPORTS,
+    DESIGN_BRIEF,
+    RAW_OUTPUT_RULES,
+    extract_code,
+    format_domain_spec,
+    result_dict,
+    validate_generated,
+)
+
+logger = logging.getLogger("heaven.claude")
+
 CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
-CLAUDE_MODEL = "claude-3-5-sonnet-20241022"
+# Override with CLAUDE_MODEL in the environment; claude-3-5-sonnet-20241022 has been retired.
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+PAGE_MAX_TOKENS = int(os.environ.get("CLAUDE_PAGE_MAX_TOKENS", "16000"))
+COMPONENT_MAX_TOKENS = int(os.environ.get("CLAUDE_COMPONENT_MAX_TOKENS", "8000"))
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Layout Strategy Pool — Claude picks one per project for maximum variety
@@ -77,14 +93,16 @@ No two projects should ever look alike. You achieve this by:
    - Active navigation highlighting
 
 ABSOLUTE RULES:
-- ALWAYS start with `'use client';` — every page uses interactivity
-- Import ONLY from: react, next/link, next/image, lucide-react
+- Start with `'use client';` whenever the file uses hooks or event handlers
+- Import ONLY from: react, next/link, next/dynamic, lucide-react, clsx, tailwind-merge
 - Use Tailwind CSS only — no external CSS imports
 - Inline custom keyframe animations as <style> tags when needed
-- Generate 300+ lines of high-quality, production-ready code
 - Never write TODO, placeholder, "Lorem ipsum", "coming soon", or empty sections
-- Never use white backgrounds unless explicitly for a light theme project
-- Every section must have REAL data specific to the business/project"""
+- Never use generic SaaS filler ("Structured Interfaces Built for Clarity", "Core capabilities", "Why Choose ...")
+- Choose a light, dark or mixed theme that suits the domain — a school or clinic does not need a neon dark theme
+- When a normalized domain specification is supplied, it is ground truth: use its exact name and spelling,
+  its stats, offerings, sections and location
+- Every section must have REAL, specific content for this client"""
 
 
 def _make_layout_prompt(
@@ -94,42 +112,40 @@ def _make_layout_prompt(
     layout: str,
     tech_stack: str,
     endpoints: List[str],
+    domain_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
-    return f"""Generate src/app/page.tsx — a COMPLETE, BESPOKE, PRODUCTION-READY React component.
+    feature_lines = chr(10).join(f"  • {f}" for f in features[:8]) or "  • (none listed)"
+    spec_block = format_domain_spec(domain_spec)
+    return f"""Generate src/app/page.tsx — a COMPLETE, BESPOKE, PRODUCTION-READY React component for THIS specific client.
 
-═══════════════════════════════════════════
 PROJECT BRIEF
-═══════════════════════════════════════════
 Project Name: {project_name}
-Business Idea: {idea}
-Key Features: {chr(10).join(f'  • {f}' for f in features[:8])}
+User's request: {idea}
+Planned features:
+{feature_lines}
 Tech Stack: {tech_stack}
-API Endpoints available: {', '.join(endpoints[:6]) if endpoints else 'None'}
+API endpoints available: {', '.join(endpoints[:6]) if endpoints else 'None'}
 
-═══════════════════════════════════════════
-LAYOUT STRATEGY: {layout.upper()}
-═══════════════════════════════════════════
+{spec_block}
+
+LAYOUT STARTING POINT: {layout.upper()}
 {_layout_instructions(layout)}
+Treat this strictly as a starting direction. Bend it to the client's domain; where it conflicts with the
+domain spec (palette, tone, audience), the spec wins.
 
-═══════════════════════════════════════════
-REQUIRED SECTIONS (ALL must be present)
-═══════════════════════════════════════════
-1. Navigation bar — styled specifically for {layout}
-2. Hero section — implements the layout strategy above (NOT just centered text)
-3. Stats/social proof row — 4 real statistics specific to {project_name}
-4. Main content section — cards/grid matching {layout} style
-5. Features or services section — 3-6 items with icons from lucide-react
-6. Testimonials — 2-3 real-feeling customer reviews
-7. Contact or CTA section — with a functional form using useState
-8. Footer — with navigation, social links, copyright
+REQUIRED CONTENT
+1. A navigation pattern that suits the layout, with a working mobile menu.
+2. A hero that states the client's real identity (exact name, what they do, where) — not a generic pitch.
+3. The sections listed in the spec's `sections` (if the spec has none, the sections this domain truly needs), in a sensible order.
+4. The spec's stats and offerings, shown in a Bento grid and at least one interactive pattern
+   (tabs, filters, modal, or accordion) driven by useState.
+5. A contact / enquiry form with client-side validation and a success state.
+6. A footer with real navigation and the client's name.
 
-═══════════════════════════════════════════
-OUTPUT FORMAT
-═══════════════════════════════════════════
-Return ONLY this JSON object, no markdown, no explanation:
-{{"path": "src/app/page.tsx", "content": "COMPLETE_TSX_CODE_HERE", "language": "typescript"}}
+{DESIGN_BRIEF}
 
-The "content" must be the complete, runnable TSX file (300+ lines). Use \\n for newlines inside the JSON string."""
+{RAW_OUTPUT_RULES}
+Aim for 300+ lines of high-quality code."""
 
 
 def _layout_instructions(layout: str) -> str:
@@ -214,17 +230,29 @@ def _make_component_prompt(
     idea: str,
     layout: str,
     context: str,
+    domain_spec: Optional[Dict[str, Any]] = None,
 ) -> str:
+    is_ui = path.endswith(".tsx")
+    design = DESIGN_BRIEF if is_ui else (
+        f"Import ONLY from: {', '.join(ALLOWED_IMPORTS)}. No TODOs, no placeholders."
+    )
     return f"""Generate the file: {path}
 
 Project: {project_name}
-Idea: {idea}
+User's request: {idea}
 Layout style: {layout}
-Context:
-{context[:1500]}
 
-Return ONLY this JSON (no markdown):
-{{"path": "{path}", "content": "COMPLETE_FILE_CONTENT", "language": "typescript"}}"""
+{format_domain_spec(domain_spec)}
+
+Project context:
+{context[:3000]}
+
+The component must share the palette, typography and tone of the page built for this client,
+and use the client's real name and content from the specification above.
+
+{design}
+
+{RAW_OUTPUT_RULES}"""
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -233,7 +261,7 @@ Return ONLY this JSON (no markdown):
 class ClaudeService:
     def __init__(self, api_key: str):
         self.api_key = api_key
-        self.client = httpx.Client(timeout=120.0)
+        self.client = httpx.Client(timeout=300.0)
         self._layout: Optional[str] = None  # Locked per project run
 
     def pick_layout(self, idea: str) -> str:
@@ -244,9 +272,9 @@ class ClaudeService:
         self._layout = layout
         return layout
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=3, max=15))
-    def _call(self, user_message: str, max_tokens: int = 8192) -> str:
-        """Make a Claude API call and return the raw text response."""
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(min=3, max=15), reraise=True)
+    def _call_raw(self, user_message: str, max_tokens: int = 8192) -> Tuple[str, str]:
+        """Make a Claude API call. Returns (text, stop_reason)."""
         resp = self.client.post(
             CLAUDE_API_URL,
             headers={
@@ -265,7 +293,12 @@ class ClaudeService:
         )
         resp.raise_for_status()
         data = resp.json()
-        return data["content"][0]["text"]
+        text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+        return text, str(data.get("stop_reason", ""))
+
+    def _call(self, user_message: str, max_tokens: int = 8192) -> str:
+        """Make a Claude API call and return the raw text response."""
+        return self._call_raw(user_message, max_tokens=max_tokens)[0]
 
     def _fix_json(self, text: str) -> str:
         """Strip markdown fences and extract first valid JSON object."""
@@ -302,6 +335,36 @@ class ClaudeService:
 
     # ── Public API ─────────────────────────────────────────────────────────
 
+    def _generate_code(
+        self,
+        path: str,
+        prompt: str,
+        max_tokens: int,
+        fallback: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Ask Claude for a raw source file and validate it.
+
+        Never substitutes a template silently: on failure the result carries an `error`
+        explaining exactly why, and `content` is `fallback` (or "" when there is none) so
+        the caller can decide what to do and log the reason.
+        """
+        try:
+            text, stop_reason = self._call_raw(prompt, max_tokens=max_tokens)
+        except Exception as exc:  # noqa: BLE001
+            reason = f"Claude API call failed: {type(exc).__name__}: {str(exc)[:200]}"
+            logger.error("generate %s: %s", path, reason)
+            return result_dict(path, fallback or "", error=reason)
+
+        code = extract_code(text, path)
+        if stop_reason == "max_tokens":
+            reason = f"output truncated at max_tokens={max_tokens}"
+        else:
+            reason = validate_generated(path, code)
+        if reason:
+            logger.error("generate %s: %s", path, reason)
+            return result_dict(path, fallback or "", error=reason)
+        return result_dict(path, code)
+
     def generate_page(
         self,
         project_name: str,
@@ -310,11 +373,15 @@ class ClaudeService:
         tech_stack: str,
         endpoints: List[str],
         layout: Optional[str] = None,
+        domain_spec: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Generate the main page.tsx with a unique bespoke layout."""
+        """Generate src/app/page.tsx with a bespoke, domain-specific layout.
+
+        `domain_spec` is the normalize_domain_spec() output. On failure the returned dict has an
+        `error` key and EMPTY content — no generic template is injected here.
+        """
         if not layout:
             layout = self.pick_layout(idea)
-
         prompt = _make_layout_prompt(
             project_name=project_name,
             idea=idea,
@@ -322,20 +389,9 @@ class ClaudeService:
             layout=layout,
             tech_stack=tech_stack,
             endpoints=endpoints,
+            domain_spec=domain_spec,
         )
-
-        fallback_content = self._default_page_fallback(project_name, idea, layout)
-        result = self._parse_json(prompt, {
-            "path": "src/app/page.tsx",
-            "content": fallback_content,
-            "language": "typescript",
-        }, max_tokens=8192)
-
-        # Ensure content is not empty
-        if not result.get("content") or len(result.get("content", "")) < 200:
-            result["content"] = fallback_content
-
-        return result
+        return self._generate_code("src/app/page.tsx", prompt, max_tokens=PAGE_MAX_TOKENS)
 
     def generate_component(
         self,
@@ -344,30 +400,25 @@ class ClaudeService:
         idea: str,
         context: str,
         layout: Optional[str] = None,
+        domain_spec: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Generate any non-page component (Navbar, Footer, sections, etc.)."""
+        """Generate any non-page file (Navbar, Footer, sections, ...). Falls back to a minimal stub only on failure."""
         if not layout:
             layout = self._layout or "luxury-glassmorphic"
-
         prompt = _make_component_prompt(
             path=path,
             project_name=project_name,
             idea=idea,
             layout=layout,
             context=context,
+            domain_spec=domain_spec,
         )
-
-        fallback = self._default_component_fallback(path, project_name)
-        result = self._parse_json(prompt, {
-            "path": path,
-            "content": fallback,
-            "language": "typescript",
-        }, max_tokens=4096)
-
-        if not result.get("content") or len(result.get("content", "")) < 50:
-            result["content"] = fallback
-
-        return result
+        return self._generate_code(
+            path,
+            prompt,
+            max_tokens=COMPONENT_MAX_TOKENS,
+            fallback=self._default_component_fallback(path, project_name),
+        )
 
     def self_correct(self, error: str, buggy: Dict) -> Dict:
         """Ask Claude to fix a TypeScript/build error."""
@@ -388,211 +439,6 @@ Rules:
         return self._parse_json(prompt, buggy, max_tokens=6000)
 
     # ── Fallback content generators ────────────────────────────────────────
-
-    def _default_page_fallback(self, project_name: str, idea: str, layout: str) -> str:
-        """Generate a solid fallback page if Claude fails."""
-        colors = self._derive_colors(idea)
-        return f"""'use client';
-import {{ useState }} from 'react';
-import {{ Star, ArrowRight, Menu, X, CheckCircle, Phone, Mail, MapPin }} from 'lucide-react';
-
-const FEATURES = [
-  {{ icon: Star, title: 'Premium Quality', desc: 'Every detail crafted to perfection for {project_name}.' }},
-  {{ icon: CheckCircle, title: 'Expert Team', desc: 'Industry veterans with decades of combined experience.' }},
-  {{ icon: ArrowRight, title: 'Fast Delivery', desc: 'Your project delivered on time, every time.' }},
-];
-
-const TESTIMONIALS = [
-  {{ name: 'Sarah Johnson', text: 'Absolutely outstanding! Best experience I have ever had.', stars: 5, avatar: '👩' }},
-  {{ name: 'Michael Chen', text: 'Exceeded every expectation. Will recommend to everyone.', stars: 5, avatar: '👨' }},
-  {{ name: 'Emma Williams', text: 'Professional, efficient, and genuinely brilliant.', stars: 5, avatar: '👩‍💼' }},
-];
-
-export default function Page() {{
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [email, setEmail] = useState('');
-  const [submitted, setSubmitted] = useState(false);
-
-  return (
-    <main className="min-h-screen bg-gradient-to-br from-[{colors['bg_from']}] via-[{colors['bg_via']}] to-[{colors['bg_to']}] text-white">
-      <style>{{`
-        @keyframes float {{ 0%, 100% {{ transform: translateY(0px); }} 50% {{ transform: translateY(-12px); }} }}
-        @keyframes glow {{ 0%, 100% {{ opacity: 0.6; }} 50% {{ opacity: 1; }} }}
-        .float {{ animation: float 4s ease-in-out infinite; }}
-        .glow {{ animation: glow 3s ease-in-out infinite; }}
-      `}}</style>
-
-      {{/* Nav */}}
-      <nav className="fixed top-0 w-full z-50 backdrop-blur-xl bg-black/20 border-b border-white/10">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex justify-between items-center">
-          <span className="text-xl font-black bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} bg-clip-text text-transparent">
-            {project_name}
-          </span>
-          <div className="hidden md:flex gap-8 text-sm text-gray-300">
-            {{'About,Services,Portfolio,Contact'.split(',').map(l => (
-              <a key={{l}} href={{`#${{l.toLowerCase()}}`}} className="hover:text-white transition-colors">{{}}</a>
-            ))}}
-          </div>
-          <a href="#contact" className="hidden md:block px-5 py-2 rounded-full bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} text-sm font-semibold hover:opacity-90 transition-opacity">
-            Get Started
-          </a>
-          <button onClick={{() => setMenuOpen(!menuOpen)}} className="md:hidden text-white">
-            {{menuOpen ? <X size={{24}} /> : <Menu size={{24}} />}}
-          </button>
-        </div>
-        {{menuOpen && (
-          <div className="md:hidden bg-black/90 backdrop-blur-xl px-6 pb-6 flex flex-col gap-4 text-sm text-gray-300">
-            {{'About,Services,Portfolio,Contact'.split(',').map(l => (
-              <a key={{l}} href={{`#${{l.toLowerCase()}}`}} onClick={{() => setMenuOpen(false)}} className="hover:text-white">{{}}</a>
-            ))}}
-          </div>
-        )}}
-      </nav>
-
-      {{/* Hero */}}
-      <section className="relative min-h-screen flex items-center justify-center px-6 pt-20 overflow-hidden">
-        <div className="absolute inset-0 overflow-hidden pointer-events-none">
-          <div className="absolute top-1/4 left-1/4 w-96 h-96 rounded-full bg-{colors['blob1']}/20 blur-3xl float" />
-          <div className="absolute bottom-1/4 right-1/4 w-80 h-80 rounded-full bg-{colors['blob2']}/20 blur-3xl float" style={{{{animationDelay:'2s'}}}} />
-        </div>
-        <div className="relative text-center max-w-5xl">
-          <span className="inline-block mb-6 px-4 py-1.5 rounded-full border border-white/20 bg-white/5 text-xs font-mono text-gray-400 uppercase tracking-widest glow">
-            Premium · Trusted · {project_name}
-          </span>
-          <h1 className="text-5xl md:text-7xl lg:text-8xl font-black leading-none mb-6">
-            <span className="bg-gradient-to-r from-white to-gray-400 bg-clip-text text-transparent block">
-              Welcome to
-            </span>
-            <span className="bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} bg-clip-text text-transparent block">
-              {project_name}
-            </span>
-          </h1>
-          <p className="text-xl text-gray-400 max-w-2xl mx-auto mb-10 leading-relaxed">
-            {idea[:120] if len(idea) > 30 else 'A premium experience crafted with passion and precision.'}
-          </p>
-          <div className="flex flex-col sm:flex-row gap-4 justify-center">
-            <a href="#contact" className="px-8 py-4 rounded-full bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} font-semibold text-lg hover:scale-105 transition-transform shadow-xl">
-              Get Started →
-            </a>
-            <a href="#services" className="px-8 py-4 rounded-full border border-white/20 bg-white/5 font-semibold text-lg hover:bg-white/10 transition-colors">
-              Learn More
-            </a>
-          </div>
-          <div className="mt-16 grid grid-cols-2 md:grid-cols-4 gap-6">
-            {{[['12+','Years'],['500+','Clients'],['4.9★','Rating'],['100%','Satisfaction']].map(([v,l]) => (
-              <div key={{l}} className="p-4 rounded-2xl bg-white/5 border border-white/10 hover:border-{colors['primary']}/50 transition-colors">
-                <div className="text-2xl font-black text-white">{{v}}</div>
-                <div className="text-sm text-gray-500 mt-1">{{l}}</div>
-              </div>
-            ))}}
-          </div>
-        </div>
-      </section>
-
-      {{/* Features */}}
-      <section id="services" className="py-24 px-6">
-        <div className="max-w-7xl mx-auto">
-          <div className="text-center mb-16">
-            <h2 className="text-4xl md:text-5xl font-black mb-4">Why Choose <span className="bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} bg-clip-text text-transparent">{project_name}</span></h2>
-            <p className="text-gray-400 text-lg max-w-2xl mx-auto">Everything you need, crafted to the highest standard.</p>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {{FEATURES.map((f) => (
-              <div key={{f.title}} className="group p-8 rounded-3xl bg-white/[0.03] border border-white/[0.06] hover:border-{colors['primary']}/30 hover:bg-white/[0.06] transition-all duration-300 hover:-translate-y-1">
-                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-{colors['primary']} to-{colors['accent']} flex items-center justify-center mb-6">
-                  <f.icon size={{20}} className="text-white" />
-                </div>
-                <h3 className="text-xl font-bold text-white mb-3">{{f.title}}</h3>
-                <p className="text-gray-400 leading-relaxed">{{f.desc}}</p>
-              </div>
-            ))}}
-          </div>
-        </div>
-      </section>
-
-      {{/* Testimonials */}}
-      <section className="py-24 px-6 bg-black/20">
-        <div className="max-w-7xl mx-auto">
-          <h2 className="text-4xl font-black text-center mb-16">What Our <span className="bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} bg-clip-text text-transparent">Clients Say</span></h2>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {{TESTIMONIALS.map((t) => (
-              <div key={{t.name}} className="p-8 rounded-3xl bg-white/[0.03] border border-white/[0.06]">
-                <div className="flex mb-4">{{Array.from({{length:t.stars}}).map((_,i) => <span key={{i}} className="text-amber-400">★</span>)}}</div>
-                <p className="text-gray-300 italic mb-6">"{{t.text}}"</p>
-                <div className="flex items-center gap-3">
-                  <span className="text-2xl">{{t.avatar}}</span>
-                  <span className="font-semibold text-white">{{t.name}}</span>
-                </div>
-              </div>
-            ))}}
-          </div>
-        </div>
-      </section>
-
-      {{/* Contact */}}
-      <section id="contact" className="py-24 px-6">
-        <div className="max-w-2xl mx-auto text-center">
-          <h2 className="text-4xl font-black mb-4">Ready to <span className="bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} bg-clip-text text-transparent">Get Started?</span></h2>
-          <p className="text-gray-400 mb-10">Drop us your email and we'll be in touch within 24 hours.</p>
-          {{!submitted ? (
-            <form onSubmit={{(e) => {{ e.preventDefault(); setSubmitted(true); }}}} className="flex flex-col sm:flex-row gap-4 justify-center">
-              <input
-                type="email"
-                value={{email}}
-                onChange={{(e) => setEmail(e.target.value)}}
-                placeholder="your@email.com"
-                required
-                className="flex-1 px-6 py-4 rounded-full bg-white/5 border border-white/20 text-white placeholder-gray-500 focus:outline-none focus:border-{colors['primary']}/50"
-              />
-              <button type="submit" className="px-8 py-4 rounded-full bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} font-semibold hover:opacity-90 transition-opacity whitespace-nowrap">
-                Contact Us →
-              </button>
-            </form>
-          ) : (
-            <div className="p-8 rounded-3xl bg-white/5 border border-{colors['primary']}/30">
-              <div className="text-4xl mb-4">🎉</div>
-              <h3 className="text-xl font-bold text-white mb-2">You're on the list!</h3>
-              <p className="text-gray-400">We'll reach out to {{email}} within 24 hours.</p>
-            </div>
-          )}}
-        </div>
-      </section>
-
-      {{/* Footer */}}
-      <footer className="border-t border-white/10 py-12 px-6">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
-          <span className="text-xl font-black bg-gradient-to-r from-{colors['primary']} to-{colors['accent']} bg-clip-text text-transparent">{project_name}</span>
-          <div className="flex gap-8 text-sm text-gray-500">
-            <a href="#" className="hover:text-white transition-colors">Privacy</a>
-            <a href="#" className="hover:text-white transition-colors">Terms</a>
-            <a href="#contact" className="hover:text-white transition-colors">Contact</a>
-          </div>
-          <p className="text-gray-600 text-sm">© {{new Date().getFullYear()}} {project_name}. All rights reserved.</p>
-        </div>
-      </footer>
-    </main>
-  );
-}}
-"""
-
-    def _derive_colors(self, idea: str) -> Dict[str, str]:
-        """Derive a color scheme based on the project idea keywords."""
-        idea_lower = idea.lower()
-
-        if any(w in idea_lower for w in ["restaurant", "cafe", "food", "kitchen", "dining", "bistro", "eat"]):
-            return {"primary": "amber-500", "accent": "orange-600", "bg_from": "#0d0805", "bg_via": "#1a0f06", "bg_to": "#0a0706", "blob1": "amber-600", "blob2": "orange-700"}
-        elif any(w in idea_lower for w in ["gym", "fitness", "sport", "workout", "yoga", "health"]):
-            return {"primary": "green-400", "accent": "emerald-500", "bg_from": "#040d07", "bg_via": "#061a0d", "bg_to": "#040a06", "blob1": "green-600", "blob2": "emerald-700"}
-        elif any(w in idea_lower for w in ["saas", "software", "tech", "ai", "app", "dashboard", "platform"]):
-            return {"primary": "blue-400", "accent": "cyan-500", "bg_from": "#040810", "bg_via": "#06101a", "bg_to": "#040812", "blob1": "blue-700", "blob2": "cyan-800"}
-        elif any(w in idea_lower for w in ["luxury", "hotel", "premium", "spa", "resort", "exclusive"]):
-            return {"primary": "yellow-400", "accent": "amber-300", "bg_from": "#0a0903", "bg_via": "#14110a", "bg_to": "#0a0900", "blob1": "yellow-700", "blob2": "amber-800"}
-        elif any(w in idea_lower for w in ["portfolio", "creative", "agency", "design", "art", "studio"]):
-            return {"primary": "violet-400", "accent": "pink-500", "bg_from": "#08040d", "bg_via": "#100818", "bg_to": "#080410", "blob1": "violet-700", "blob2": "pink-800"}
-        elif any(w in idea_lower for w in ["shop", "store", "ecommerce", "fashion", "clothing", "retail"]):
-            return {"primary": "rose-400", "accent": "pink-600", "bg_from": "#0d0408", "bg_via": "#1a0610", "bg_to": "#0d040a", "blob1": "rose-700", "blob2": "pink-900"}
-        else:
-            return {"primary": "purple-400", "accent": "indigo-500", "bg_from": "#06040d", "bg_via": "#0a0616", "bg_to": "#060410", "blob1": "purple-700", "blob2": "indigo-800"}
 
     def _default_component_fallback(self, path: str, project_name: str) -> str:
         """Generate a solid fallback for any component."""
