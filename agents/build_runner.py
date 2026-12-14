@@ -91,9 +91,16 @@ def _scaffold_content(path: str, project_name: str, ep: Optional[ApiEndpoint] = 
     # Layout — critical, app won't render without it
     if p in ("src/app/layout.tsx", "app/layout.tsx"):
         return layout_tsx(project_name)
-    # Page — Claude generates bespoke unique UI if available, otherwise fallback
+    # Page — use dynamic builder when LLM is active, otherwise let synthesis loop handle it
     if p in ("src/app/page.tsx", "app/page.tsx"):
-        # Return None so that the synthesis loop handles page generation via Claude
+        if _current_llm is not None:
+            ptype = detect_project_type(raw_idea or project_name)
+            return build_dynamic_page(
+                project_type=ptype,
+                project_name=project_name,
+                raw_idea=raw_idea,
+                llm_call=_current_llm._parse_json,
+            )
         return None
     # Static files that don't need LLM
     if p == ".env.example":
@@ -546,7 +553,7 @@ def _env_markdown(agreement: FeatureAgreement, secrets: list) -> str:
         *[f"{s}=your_{s.lower()}_here" for s in sorted(set(secrets))],
         "DATABASE_URL=postgresql://user:pass@host/db",
         "NEXTAUTH_SECRET=generate_with_openssl_rand_base64_32",
-        "NEXTAUTH_URL=https://your-app.vercel.app",
+        "NEXTAUTH_URL=[https://your-app.vercel.app](https://your-app.vercel.app)",
         "```",
         "\n## Deploy Steps",
         "1. Import repo to Vercel → vercel.com/new",
