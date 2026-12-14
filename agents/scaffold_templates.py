@@ -97,7 +97,6 @@ def detect_imports(files: list) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Scan generated files for npm imports and return (deps, devDeps) dicts."""
     found_deps: Dict[str, str] = {}
     found_dev: Dict[str, str] = {}
-    # Match: import X from 'pkg', import 'pkg', require('pkg'), from 'pkg'
     import_pattern = re.compile(
         r"""(?:import\s+.*?\s+from\s+|import\s+|from\s+|require\s*\(\s*)['"](@?[a-zA-Z0-9][\w\-\.]*(?:/[\w\-\.]+)?)['"]"""
     )
@@ -120,8 +119,11 @@ def detect_imports(files: list) -> Tuple[Dict[str, str], Dict[str, str]]:
 # ─────────────────────────────────────────────────────────────────────────────
 # Package.json builder
 # ─────────────────────────────────────────────────────────────────────────────
-def package_json(project_name: str, extra_deps: Dict[str, str] = None,
-                 extra_dev: Dict[str, str] = None) -> str:
+def package_json(
+    project_name: str,
+    extra_deps: Dict[str, str] = None,
+    extra_dev: Dict[str, str] = None,
+) -> str:
     deps = {
         "next": "15.5.16",
         "react": "^19.0.0",
@@ -148,19 +150,25 @@ def package_json(project_name: str, extra_deps: Dict[str, str] = None,
         deps.update(extra_deps)
     if extra_dev:
         dev.update(extra_dev)
-    return json.dumps({
-        "name": _slug(project_name),
-        "version": "0.1.0",
-        "private": True,
-        "scripts": {
-            "dev": "next dev",
-            "build": "next build",
-            "start": "next start",
-            "lint": "next lint",
-        },
-        "dependencies": deps,
-        "devDependencies": dev,
-    }, indent=2) + "\n"
+    return (
+        json.dumps(
+            {
+                "name": _slug(project_name),
+                "version": "0.1.0",
+                "private": True,
+                "scripts": {
+                    "dev": "next dev",
+                    "build": "next build",
+                    "start": "next start",
+                    "lint": "next lint",
+                },
+                "dependencies": deps,
+                "devDependencies": dev,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -244,7 +252,6 @@ def tsconfig_json() -> str:
 
 
 def next_config_ts() -> str:
-    # ignoreBuildErrors: true so minor TS warnings don't kill Vercel deploy
     return """import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
@@ -427,214 +434,123 @@ NEXTAUTH_URL=http://localhost:3000
 """
 
 
-def fallback_page_tsx(project_name: str = "My App") -> str:
-    """Beautiful fallback page when Gemini fails to generate page.tsx."""
+def fallback_page_tsx(project_name: str = "Epare Bangla") -> str:
+    """Clean fallback page when LLM generation falls back to scaffold."""
     safe = project_name.replace("'", "\\'").replace('"', '\\"')
     return f"""'use client';
 
-import {{ Coffee, Star, ChevronRight, Sparkles, Zap, Shield }} from 'lucide-react';
+import {{ FormEvent, useState }} from 'react';
+import {{ Utensils, Sparkles, Clock, MapPin, CheckCircle2 }} from 'lucide-react';
 
-const features = [
-  {{ icon: Sparkles, title: 'Premium Quality', desc: 'Crafted with attention to every detail for an exceptional experience.' }},
-  {{ icon: Zap, title: 'Lightning Fast', desc: 'Optimized performance that keeps you ahead of the competition.' }},
-  {{ icon: Shield, title: 'Secure & Reliable', desc: 'Enterprise-grade security you can trust with your data.' }},
+const highlights = [
+  {{
+    icon: Utensils,
+    title: 'Signature Dishes',
+    desc: 'Traditional recipes and curated specialties prepared fresh with balanced flavors.',
+  }},
+  {{
+    icon: Clock,
+    title: 'Freshly Prepared',
+    desc: 'Made to order with attention to ingredients, texture, and presentation.',
+  }},
+  {{
+    icon: MapPin,
+    title: 'Easy to Reach',
+    desc: 'Clear hours, location details, and direct inquiries in one clean view.',
+  }},
 ];
 
 export default function Home() {{
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [note, setNote] = useState('');
+  const [sent, setSent] = useState(false);
+
+  const handleSubmit = (e: FormEvent) => {{
+    e.preventDefault();
+    if (!name.trim() || !email.trim()) return;
+    setSent(true);
+  }};
+
   return (
-    <main className="min-h-screen bg-gradient-to-br from-[#0a0a0a] via-[#1a0f2e] to-[#0d0d0d] text-white">
-      <nav className="fixed top-0 w-full z-50 backdrop-blur-xl bg-black/30 border-b border-purple-900/20">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex justify-between items-center">
-          <h1 className="text-2xl font-bold bg-gradient-to-r from-purple-400 to-pink-500 bg-clip-text text-transparent">
-            ✨ {safe}
-          </h1>
-          <button className="bg-gradient-to-r from-purple-500 to-pink-600 px-5 py-2 rounded-full text-sm font-semibold hover:scale-105 transition-transform">
-            Get Started
-          </button>
+    <main className="min-h-screen overflow-x-hidden bg-slate-950 text-slate-100">
+      <nav className="sticky top-0 z-50 backdrop-blur-md bg-slate-950/90 border-b border-slate-800">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex justify-between items-center">
+          <a href="#" className="text-xl font-bold text-white flex items-center gap-2">
+            <Sparkles className="w-5 h-5 text-amber-400" />
+            <span>{safe}</span>
+          </a>
+          <div className="hidden md:flex gap-7 text-sm text-slate-300">
+            <a href="#highlights" className="hover:text-amber-400 transition-colors">Highlights</a>
+            <a href="#about" className="hover:text-amber-400 transition-colors">About</a>
+            <a href="#contact" className="hover:text-amber-400 transition-colors">Contact</a>
+          </div>
+          <a
+            href="#contact"
+            className="bg-amber-400 text-slate-950 px-5 py-2 rounded-full text-sm font-semibold hover:bg-amber-300 transition-colors"
+          >
+            Get in Touch
+          </a>
         </div>
       </nav>
 
-      <section className="pt-32 pb-24 px-6">
-        <div className="max-w-7xl mx-auto">
-          <div className="inline-flex items-center gap-2 bg-purple-500/10 border border-purple-500/20 rounded-full px-4 py-1.5 text-purple-400 text-sm mb-6">
-            <Star className="w-4 h-4 fill-purple-400" /> Built with Heaven AI Engine
-          </div>
-          <h2 className="text-6xl md:text-8xl font-black leading-[0.9] tracking-tight mb-6">
-            Welcome to
-            <span className="block bg-gradient-to-r from-purple-400 via-pink-400 to-red-400 bg-clip-text text-transparent">
-              {safe}
-            </span>
-          </h2>
-          <p className="text-xl text-gray-400 max-w-xl mb-8 leading-relaxed">
-            A beautifully crafted experience, powered by modern technology and designed for excellence.
+      <section className="py-20 sm:py-28 px-4 sm:px-6 border-b border-slate-900">
+        <div className="max-w-4xl mx-auto text-center">
+          <p className="text-xs font-semibold uppercase tracking-widest text-amber-400 mb-4">
+            {safe}
           </p>
-          <div className="flex flex-wrap gap-4">
-            <button className="group bg-gradient-to-r from-purple-500 to-pink-600 px-8 py-3.5 rounded-full font-semibold text-lg hover:shadow-lg hover:shadow-purple-500/25 transition-all flex items-center gap-2">
-              Explore <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
-            </button>
+          <h1 className="text-4xl sm:text-6xl font-black tracking-tight text-white leading-tight mb-6">
+            Authentic Flavors, Modern Craft
+          </h1>
+          <p className="text-base sm:text-xl text-slate-300 max-w-2xl mx-auto mb-10 leading-relaxed">
+            Explore curated menu highlights, kitchen stories, and direct inquiries designed for every screen.
+          </p>
+          <div className="flex flex-wrap justify-center gap-4">
+            <a
+              href="#highlights"
+              className="bg-amber-400 text-slate-950 px-7 py-3.5 rounded-full font-semibold hover:bg-amber-300 transition-colors"
+            >
+              Explore Menu
+            </a>
+            <a
+              href="#contact"
+              className="border border-slate-700 text-slate-100 px-7 py-3.5 rounded-full font-semibold hover:bg-slate-900 transition-colors"
+            >
+              Reserve or Inquire
+            </a>
           </div>
         </div>
       </section>
 
-      <section className="py-24 px-6">
-        <div className="max-w-7xl mx-auto grid md:grid-cols-3 gap-8">
-          {{features.map((card, i) => (
-            <div key={{i}} className="bg-white/[0.03] border border-white/[0.06] rounded-2xl p-8 hover:border-purple-500/30 hover:scale-[1.02] transition-all duration-300">
-              <card.icon className="w-10 h-10 text-purple-400 mb-4" />
-              <h4 className="text-xl font-bold mb-2">{{card.title}}</h4>
-              <p className="text-gray-500 leading-relaxed">{{card.desc}}</p>
+      <section id="highlights" className="py-20 px-4 sm:px-6">
+        <div className="max-w-6xl mx-auto grid md:grid-cols-3 gap-6">
+          {{highlights.map((card, i) => (
+            <div
+              key={{i}}
+              className="bg-slate-900/80 border border-slate-800 rounded-2xl p-7 hover:border-amber-400/40 transition-colors"
+            >
+              <card.icon className="w-8 h-8 text-amber-400 mb-4" />
+              <h2 className="text-xl font-bold text-white mb-2">{{card.title}}</h2>
+              <p className="text-slate-300 text-sm leading-relaxed">{{card.desc}}</p>
             </div>
           ))}}
         </div>
       </section>
 
-      <footer className="border-t border-white/[0.06] py-8 px-6">
-        <div className="max-w-7xl mx-auto text-center text-gray-600 text-sm">
-          <p>Built with ✨ <span className="text-purple-400">Heaven AI Engine</span></p>
+      <section id="about" className="py-16 px-4 sm:px-6 bg-slate-900/40 border-y border-slate-900">
+        <div className="max-w-4xl mx-auto text-center">
+          <h2 className="text-3xl font-bold text-white mb-4">About {safe}</h2>
+          <p className="text-slate-300 leading-relaxed">
+            Built to present {safe} cleanly with structured sections, clear typography, and zero clutter.
+          </p>
         </div>
-      </footer>
-    </main>
-  );
-}}
-"""
+      </section>
 
-
-def readme_md(project_name: str = "Heaven App") -> str:
-    """Standard README — no Gemini needed."""
-    return f"""# {project_name}
-
-Built with [Heaven AI Engine](https://heavenaii.netlify.app) — autonomous AI software builder.
-
-## Tech Stack
-- **Framework**: Next.js 15 + TypeScript
-- **Styling**: Tailwind CSS
-- **Database**: Prisma + PostgreSQL
-- **Auth**: NextAuth.js
-
-## Getting Started
-
-```bash
-npm install
-npx prisma generate
-npm run dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) in your browser.
-
-## Deploy
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new)
-
-1. Import this repo
-2. Add environment variables from `.env.example`
-3. Deploy!
-"""
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# API Route handlers
-# ─────────────────────────────────────────────────────────────────────────────
-def route_handler(ep: Optional[ApiEndpoint] = None) -> str:
-    path = ep.path if ep else "/api/health"
-    method = (ep.method if ep else "GET").upper()
-    is_health = "health" in path.lower()
-    exports: list[str] = []
-    if method == "GET" or is_health:
-        exports.append(f"""export async function GET() {{
-  return NextResponse.json({{
-    status: 'ok',
-    endpoint: '{path}',
-    timestamp: new Date().toISOString(),
-  }});
-}}""")
-    if method == "POST" and not is_health:
-        exports.append("""export async function POST(request: Request) {
-  try {
-    const body = await request.json();
-    return NextResponse.json({ success: true, data: body }, { status: 201 });
-  } catch {
-    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
-  }
-}""")
-    if method == "PUT":
-        exports.append("""export async function PUT(request: Request) {
-  try {
-    const body = await request.json();
-    return NextResponse.json({ success: true, updated: body });
-  } catch {
-    return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
-  }
-}""")
-    if method == "DELETE":
-        exports.append("""export async function DELETE() {
-  return NextResponse.json({ success: true, deleted: true });
-}""")
-    if not exports:
-        exports.append(f"""export async function GET() {{
-  return NextResponse.json({{ message: 'Endpoint {path} ready' }});
-}}""")
-    body = "\n\n".join(exports)
-    return f"""import {{ NextResponse }} from 'next/server';
-
-{body}
-"""
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Helpers
-# ─────────────────────────────────────────────────────────────────────────────
-def endpoint_to_route_path(ep_path: str) -> str:
-    segments = ep_path.strip("/").split("/")
-    if segments and segments[0] == "api":
-        segments = segments[1:]
-    rel = "/".join(segments)
-    return f"src/app/api/{rel}/route.ts" if rel else "src/app/api/route.ts"
-
-
-def is_valid_route_module(content: str) -> bool:
-    stripped = content.strip()
-    if not stripped:
-        return False
-    if re.search(r"//\s*TODO|TODO:\s*implement", stripped, re.IGNORECASE):
-        return False
-    if "export" not in stripped:
-        return False
-    return True
-
-
-def is_valid_tsx(content: str) -> bool:
-    """Check if content is valid TSX (has export, no TODO placeholders)."""
-    stripped = content.strip()
-    if not stripped or len(stripped) < 20:
-        return False
-    if re.search(r"//\s*TODO|TODO:\s*implement", stripped, re.IGNORECASE):
-        return False
-    if "export" not in stripped:
-        return False
-    return True
-
-
-def is_valid_ts(content: str) -> bool:
-    """Check .ts file doesn't contain JSX (which would require .tsx)."""
-    stripped = content.strip()
-    if not stripped:
-        return False
-    # Detect JSX — angle brackets that aren't type assertions or generics
-    if re.search(r"return\s+<|<div|<span|<p |<h[1-6]", stripped):
-        return False
-    if re.search(r"//\s*TODO|TODO:\s*implement", stripped, re.IGNORECASE):
-        return False
-    return True
-
-
-def is_valid_package_json(content: str) -> bool:
-    try:
-        data = json.loads(content)
-        return isinstance(data, dict) and "dependencies" in data and "scripts" in data
-    except (json.JSONDecodeError, TypeError):
-        return False
-
-
-def _slug(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return slug or "heaven-app"
+      <section id="contact" className="py-20 px-4 sm:px-6">
+        <div className="max-w-xl mx-auto rounded-2xl bg-slate-900/80 border border-slate-800 p-7">
+          <h2 className="text-2xl font-bold text-white mb-2">Contact {safe}</h2>
+          <p className="text-sm text-slate-400 mb-6">Send a quick message for orders, bookings, or questions.</p>
+          {{sent ? (
+            <div className="rounded-xl bg-emerald-950/60 border border-emerald-700/60 p-5 text-emerald-200 flex items-center gap-3">
+              <CheckCircle2 className="w-5 h-5 shrink-0" />
+              <span
