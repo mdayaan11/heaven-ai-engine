@@ -9,28 +9,24 @@ from typing import Any, Dict
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
-GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Prompts — each one tells Gemini EXACTLY what format to return
-# ─────────────────────────────────────────────────────────────────────────────
+MODEL_NAME = "gemini-3.8-flash"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL_NAME}:generateContent"
 
 SCOPING_PROMPT = """You are an elite Product Manager. Analyze this project idea and produce scoping questions.
 Respond ONLY in valid compact JSON — no markdown, no code blocks, no extra text:
-{"questions":[{"question_id":"q1","question_text":"...","options":["A","B","C"],"required":true}],"estimated_price_usd":500.0,"complexity_score":6,"estimated_build_time_minutes":12,"feature_summary":"..."}
+{"questions":[{"question_id":"q1","question_text":"...","options":["A","B","C"],"required":true}],"estimated_price_usd":0,"complexity_score":5,"estimated_build_time_minutes":8,"feature_summary":"..."}
 Generate 3-5 highly relevant questions specific to the project type."""
 
 AGREEMENT_PROMPT = """You are a Product Manager. Generate a Feature Agreement.
 
 CRITICAL RULES for project_name:
-- Extract a SHORT, BRANDABLE project name (2-4 words max)
-- NEVER use the user's raw prompt as the name
-- Examples: "build me a cafe website" → "Café Lumière" or "Urban Brew"
-- Examples: "make a 3d portfolio" → "Studio 3D" or "Creative Space"
-- Examples: "e-commerce for shoes" → "Sole Market" or "Step Style"
+- Extract a SHORT, CLEAN, BRANDABLE project or entity name (2-4 words max).
+- Fix spelling and capitalization (e.g., "siliguri institute of techlonocgy collge" -> "Siliguri Institute of Technology").
+- NEVER use the raw prompt or technical keywords like "HTML5", "CSS", "Responsive", "Website", or "Clean" as the brand name.
+- If no entity/brand is named, invent a realistic, fitting brand name for the domain.
 
 Respond ONLY in valid compact JSON — no markdown:
-{"project_name":"SHORT BRAND NAME","tech_stack":"Next.js 15 + TypeScript + Tailwind CSS","features":["feature1","feature2"],"out_of_scope":["item1"],"price_usd":500.0,"delivery_estimate":"12 min","manifest_xml":"<manifest><v>1</v></manifest>"}"""
+{"project_name":"SHORT BRAND NAME","tech_stack":"Next.js 15 + TypeScript + Tailwind CSS","features":["feature1","feature2"],"out_of_scope":["item1"],"price_usd":0,"delivery_estimate":"8 min","manifest_xml":"<manifest><v>1</v></manifest>"}"""
 
 ARCHITECTURE_PROMPT = """You are a Software Architect. Generate a minimal technical blueprint.
 Keep ALL string values SHORT (one line max). No SQL. No Prisma syntax in strings.
@@ -40,10 +36,9 @@ Respond ONLY in valid compact JSON — no markdown:
 SYNTHESIS_PROMPT = """You are a world-class Senior Full-Stack Developer and UI/UX Designer.
 Generate a COMPLETE, PRODUCTION-READY file. Rules:
 - NO placeholders. NO TODOs. NO "// implement here". Write REAL working code.
+- NEVER invent fake review names like "Sarah Johnson", "Michael Chen", or unrequested dollar pricing tables.
+- Ensure high button text contrast (use dark text like text-slate-950 on bright amber/yellow/cyan buttons).
 - Add 'use client'; at the top if the component uses useState, useEffect, onClick, or any interactivity.
-- Use Tailwind CSS classes for ALL styling. Make it VISUALLY STUNNING.
-- Use real colors (gradients, dark themes). Real content. Real functionality.
-- For components: Make them interactive with hover effects, transitions.
 - Import only from: react, next/link, next/image, next/dynamic, lucide-react.
 
 Respond ONLY in valid JSON — no markdown:
@@ -51,31 +46,16 @@ Respond ONLY in valid JSON — no markdown:
 
 PAGE_QUALITY_PROMPT = """You are a world-class UI/UX Developer. Generate src/app/page.tsx.
 
-YOU MUST generate a COMPLETE, BEAUTIFUL, INTERACTIVE page with ALL of these sections:
-1. Fixed glassmorphism navbar with logo + navigation links
-2. Massive hero section with gradient text, tagline, and CTA buttons
-3. Statistics row (e.g. "12+ Years", "50k+ Customers", "4.9★ Rating")
-4. Feature/service cards grid (3-6 cards) with icons from lucide-react
-5. Testimonials/reviews section with star ratings
-6. Contact or CTA section with a form or action
-7. Footer with links and copyright
+Generate a COMPLETE, INTERACTIVE page tailored to the project context:
+1. Top navigation bar with brand name and clean navigation links + mobile menu toggle
+2. Hero section with a clear headline (NO "Welcome to..." and NO trailing commas), a 1-2 sentence subheadline, and action buttons with high contrast
+3. Feature or highlight cards grid (3-6 cards) with icons from lucide-react
+4. About / How It Works section with concrete takeaways
+5. Interactive contact/inquiry form with client-side validation and confirmation message
+6. Compact footer with copyright text and links
 
-STYLING RULES:
-- Start with: 'use client';
-- Dark theme: bg-gradient-to-br from-[#0a0a0a] via-[#1a0f2e] to-[#0d0d0d]
-- Cards: bg-white/[0.03] border border-white/[0.06] rounded-2xl
-- Hover: hover:scale-[1.02] hover:border-purple-500/30 transition-all duration-300
-- Gradients on text: bg-gradient-to-r from-amber-400 to-orange-500 bg-clip-text text-transparent
-- Buttons: bg-gradient-to-r from-purple-500 to-pink-600 rounded-full
-- Import icons ONLY from lucide-react
-- Write ALL content inline — real text, real prices, real descriptions
-- Make buttons and tabs interactive with useState
-
-DO NOT:
-- Use placeholder text, Lorem ipsum, "Coming Soon", or empty sections
-- Import packages not in package.json (only use: react, lucide-react, next/link, next/dynamic)
-- Use white or light backgrounds
-- Generate less than 100 lines of code
+DO NOT include fake "12+ Years / 500+ Clients" counters, fake testimonials, or dollar pricing blocks unless explicitly requested.
+Ensure bright buttons use dark text (text-slate-950) so text is always crisp and readable.
 
 Respond ONLY in valid JSON:
 {"path":"src/app/page.tsx","content":"COMPLETE_CODE","language":"typescript"}"""
@@ -110,7 +90,6 @@ class GeminiService:
         return text
 
     def _parse_json(self, system: str, user: str, default: Dict = None) -> Dict[str, Any]:
-        raw = ""
         cleaned = ""
         try:
             raw = self._call(system, user)
@@ -130,128 +109,122 @@ class GeminiService:
                 return default
             raise
 
-    # ── Name extraction ────────────────────────────────────────────────────
     @staticmethod
     def _extract_project_name(idea: str) -> str:
-        """Convert a raw user prompt into a short brand name.
-        
-        Examples:
-          'build me a portfolio im aayan sk' → 'Aayan SK'
-          'build me a 3d cafe website' → '3D Cafe'
-          'create an e-commerce store called Urban Style' → 'Urban Style'
-          'make me a portfolio my name is John Doe' → 'John Doe'
-        """
-        text = idea.strip()
-        
-        # 1. Check for explicit name: "called X", "named X", "name is X", "name: X"
+        """Extract a clean entity or brand name without grabbing technical spec words."""
+        text = re.sub(r"\s+", " ", idea.strip())
+
         name_match = re.search(
-            r"(?:called|named|name\s+is|name\s*:)\s+(.+?)(?:\s*$|\s+(?:with|using|for|please))",
-            text, re.IGNORECASE
+            r"(?:called|named|name\s+is|name\s*:)\s+([A-Za-z0-9&.'\-\s]{2,40}?)(?:\s+(?:with|using|for|please|that|which)\b|$)",
+            text,
+            re.IGNORECASE,
         )
         if name_match:
-            return name_match.group(1).strip().title()[:40]
-        
-        # 2. Check for "im X" / "i am X" / "i'm X" — extract person name
+            candidate = name_match.group(1).strip(" .,:-")
+            if candidate:
+                return candidate.title()[:40]
+
         person_match = re.search(
-            r"(?:^|\s)(?:im|i\s*am|i'm)\s+(.+?)(?:\s*$|\s+(?:and|with|using|please))",
-            text, re.IGNORECASE
+            r"(?:^|\s)(?:im|i\s*am|i'm)\s+([A-Za-z]+(?:\s+[A-Za-z]+){0,2})(?=\s+(?:and|with|using|please|who|building)\b|[.,]|$)",
+            text,
+            re.IGNORECASE,
         )
-        person_name = ""
         if person_match:
-            person_name = person_match.group(1).strip()
-            # Remove trailing filler
-            person_name = re.sub(r"\b(and|with|please|pls|thanks)\b.*$", "", person_name, flags=re.IGNORECASE).strip(" .,")
-        
-        # 3. Strip command words from beginning
-        cleaned = re.sub(
-            r"^(build|make|create|design|generate|develop|code)\s+(me\s+)?(a\s+)?",
-            "", text, flags=re.IGNORECASE
-        ).strip()
-        
-        # 4. Detect project type for suffix
+            person_name = person_match.group(1).strip(" .,:-")
+            if person_name:
+                return person_name.title()[:30]
+
+        for_match = re.search(
+            r"\bfor\s+([A-Z][A-Za-z0-9&.'\-]*(?:\s+[A-Za-z0-9&.'\-]*){0,4})",
+            text,
+        )
+        if for_match:
+            candidate = for_match.group(1).strip(" .,:-")
+            low = candidate.lower()
+            if not any(tok in low for tok in ("html5", "css", "flexbox", "grid", "vanilla js", "javascript")):
+                return candidate[:40]
+
         type_words = {
-            "portfolio": "Portfolio", "cafe": "Café", "coffee": "Café",
-            "restaurant": "Kitchen", "shop": "Store", "store": "Store",
-            "ecommerce": "Market", "e-commerce": "Market",
-            "blog": "Blog", "agency": "Studio", "gym": "Fitness",
-            "saas": "Platform", "dashboard": "Dashboard",
+            "portfolio": "Studio",
+            "cafe": "Café",
+            "coffee": "Café",
+            "restaurant": "Kitchen",
+            "shop": "Storefront",
+            "store": "Storefront",
+            "ecommerce": "Market",
+            "e-commerce": "Market",
+            "blog": "Journal",
+            "agency": "Studio",
+            "gym": "Fitness",
+            "saas": "Platform",
+            "dashboard": "Workspace",
         }
         detected_type = ""
         for keyword, label in type_words.items():
-            if keyword in cleaned.lower():
+            if re.search(rf"\b{re.escape(keyword)}\b", text.lower()):
                 detected_type = label
                 break
-        
-        # 5. Strip ALL filler/type/cuisine/theme words
+
         cleaned = re.sub(
-            r"\b(website|web\s*site|web\s*app|application|app|page|landing\s*page|"
-            r"portfolio|cafe|coffee|restaurant|shop|store|ecommerce|e-commerce|"
-            r"blog|agency|gym|saas|dashboard|3d|animated|animation|"
-            r"for|with|using|please|pls|im|i\s*am|i'm|my|name|is|of|mine|the|"
-            r"online|modern|beautiful|stylish|aesthetic|cool|awesome|best|top|"
-            r"build|make|create|design|full|stack|responsive|"
-            r"bengali|indian|italian|chinese|japanese|mexican|thai|french|korean|"
-            r"cuisine|theme|keep|which|based|style|type|like|about|want|need)\b",
-            "", cleaned, flags=re.IGNORECASE
-        ).strip()
+            r"\b(build|make|create|design|generate|develop|code|a|an|the|me|my|for|with|using|please|pls|"
+            r"clean|responsive|single-page|single|page|semantic|html5|html|css3|css|flexbox|grid|"
+            r"smooth|transitions|lightweight|vanilla|javascript|js|website|web\s*site|web\s*app|app|"
+            r"landing\s*page|include|sections|top|navigation|bar|brand|name|left|right|anchor|links|"
+            r"about|features|work|highlights|contact|mobile|menu|toggle|hero|section|clear|main|headline|"
+            r"subheadline|two|buttons|primary|cta|secondary|link|button|card|feature|highlight|grid|"
+            r"crisp|spacing|subtle|hover|states|readable|contrast|short|how|it|works|key|takeaways|"
+            r"simple|inquiry|form|basic|client-side|validation|confirmation|message|submit|compact|"
+            r"footer|copyright|text|links|design|code|rules|use|cohesive|color|palette|one|accent|"
+            r"neutral|light|dark|surfaces|high-contrast|system|google|font|pairing|works|smoothly|"
+            r"on|mobile|tablet|desktop|viewports|no|horizontal|overflow|keep|all|well-structured|"
+            r"self-contained|easy|to|edit|output|complete|runnable|files|placeholders|like|add|here)\b",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"[^A-Za-z0-9&\s-]", " ", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" -,.")
-        
-        # 6. Build final name
-        if person_name and detected_type:
-            # "im aayan sk" + portfolio → "Aayan SK"
-            return person_name.title()[:30]
-        if person_name:
-            return person_name.title()[:30]
+
         if cleaned and len(cleaned) >= 2:
             words = cleaned.split()[:4]
-            name = " ".join(w.capitalize() for w in words)
-            if detected_type and detected_type.lower() not in name.lower():
-                name = f"{name} {detected_type}"
-            return name[:40]
+            return " ".join(w.capitalize() for w in words)[:40]
         if detected_type:
-            return detected_type
-        
-        # 7. Check for "3d" in original
-        if "3d" in text.lower():
-            return "3D " + (detected_type or "Studio")
-        
-        return "Heaven Project"
+            return f"Aether {detected_type}"
+        return "Aether Studio"
 
-    # ── Default fallbacks ──────────────────────────────────────────────────
     def _default_scoping(self, idea: str) -> Dict:
         return {
             "questions": [
-                {"question_id": "q1", "question_text": "What is the primary goal?", "options": ["Showcase/Portfolio", "E-commerce", "SaaS App", "Information site"], "required": True},
-                {"question_id": "q2", "question_text": "Color theme preference?", "options": ["Dark (modern/sleek)", "Light (clean/minimal)", "Colorful/Vibrant"], "required": True},
-                {"question_id": "q3", "question_text": "Key feature priority?", "options": ["Visual design", "User auth", "Payment system", "Content management"], "required": True},
+                {"question_id": "q1", "question_text": "What is the primary goal?", "options": ["Showcase/Portfolio", "Information site", "Product/Service page", "Community/Event"], "required": True},
+                {"question_id": "q2", "question_text": "Surface preference?", "options": ["Dark surface", "Light surface", "Balanced contrast"], "required": True},
+                {"question_id": "q3", "question_text": "Key priority?", "options": ["Clear structure", "Interactive highlights", "Contact capture", "Fast load"], "required": True},
             ],
-            "estimated_price_usd": 500.0,
+            "estimated_price_usd": 0,
             "complexity_score": 5,
-            "estimated_build_time_minutes": 10,
+            "estimated_build_time_minutes": 8,
             "feature_summary": idea[:200],
         }
 
     def _default_architecture(self) -> Dict:
         return {
-            "database_tables": [{"table_name": "users", "prisma_schema": "model User { id Int @id }", "sql_schema": "users(id,email)"}],
+            "database_tables": [],
             "api_endpoints": [{"method": "GET", "path": "/api/health", "description": "Health check", "request_body": {}, "response_schema": {}, "status_codes": [200], "auth_required": False}],
             "tech_stack_manifest": "Next.js 15 + TypeScript + Tailwind CSS",
             "folder_structure": "src/app/",
-            "env_variables_needed": ["DATABASE_URL", "NEXTAUTH_SECRET"],
+            "env_variables_needed": [],
         }
 
     def _default_agreement(self, idea: str) -> Dict:
         return {
             "project_name": self._extract_project_name(idea),
             "tech_stack": "Next.js 15 + TypeScript + Tailwind CSS",
-            "features": ["Beautiful UI", "Interactive components", "Responsive design", "Dark theme"],
-            "out_of_scope": ["Mobile app", "Advanced analytics"],
-            "price_usd": 500.0,
-            "delivery_estimate": "12 min build",
+            "features": ["Responsive navigation", "Structured hero", "Highlight cards", "Interactive contact form"],
+            "out_of_scope": ["Native mobile app", "Payment checkout"],
+            "price_usd": 0,
+            "delivery_estimate": "8 min build",
             "manifest_xml": "<manifest><project>v1</project></manifest>",
         }
 
-    # ── Public API ──────────────────────────────────────────────────────────
     def run_scoping(self, idea: str) -> Dict:
         return self._parse_json(SCOPING_PROMPT, f"Project idea: {idea}", self._default_scoping(idea))
 
@@ -259,7 +232,7 @@ class GeminiService:
         raw = self._parse_json(
             ARCHITECTURE_PROMPT,
             f"Project: {manifest[:500]}\nAnswers: {json.dumps(answers)}",
-            self._default_architecture()
+            self._default_architecture(),
         )
         endpoints = raw.get("api_endpoints", [])
         if isinstance(endpoints, dict):
@@ -281,15 +254,12 @@ class GeminiService:
 
     def generate_file(self, path: str, context: str, existing: list) -> Dict:
         done = "\n".join(f"- {f['path']}" for f in existing[:10])
-        # Extract project name from context
-        proj_name = "My App"
+        proj_name = "Aether Studio"
         for line in context.split("\n"):
             if line.strip().startswith("PROJECT:"):
                 proj_name = line.split(":", 1)[1].strip()
                 break
-        # Use enhanced prompt for main page
         prompt = PAGE_QUALITY_PROMPT if path in ("src/app/page.tsx", "app/page.tsx") else SYNTHESIS_PROMPT
-        # Smart fallback based on file type — NEVER a blank page
         if path in ("src/app/page.tsx", "app/page.tsx"):
             from agents.scaffold_templates import fallback_page_tsx
             fallback_content = fallback_page_tsx(proj_name)
@@ -301,20 +271,25 @@ import {{ useState }} from 'react';
 export default function Navbar() {{
   const [open, setOpen] = useState(false);
   return (
-    <nav className="fixed top-0 w-full z-50 backdrop-blur-xl bg-black/30 border-b border-white/10">
+    <nav className="fixed top-0 w-full z-50 backdrop-blur-xl bg-slate-950/80 border-b border-white/10">
       <div className="max-w-7xl mx-auto px-6 py-4 flex justify-between items-center">
-        <h1 className="text-xl font-bold bg-gradient-to-r from-purple-400 to-pink-500 bg-clip-text text-transparent">
-          {proj_name}
-        </h1>
-        <div className="hidden md:flex gap-6 text-sm text-gray-300">
-          <a href="#" className="hover:text-white transition-colors">Home</a>
-          <a href="#about" className="hover:text-white transition-colors">About</a>
-          <a href="#contact" className="hover:text-white transition-colors">Contact</a>
+        <a href="#" className="text-xl font-bold text-white">{proj_name}</a>
+        <div className="hidden md:flex gap-6 text-sm text-slate-300">
+          <a href="#features" className="hover:text-amber-400 transition-colors">Features</a>
+          <a href="#about" className="hover:text-amber-400 transition-colors">About</a>
+          <a href="#contact" className="hover:text-amber-400 transition-colors">Contact</a>
         </div>
-        <button onClick={{() => setOpen(!open)}} className="md:hidden text-white">
+        <button type="button" onClick={{() => setOpen(!open)}} aria-label="Toggle Menu" className="md:hidden text-white">
           {{open ? <X /> : <Menu />}}
         </button>
       </div>
+      {{open && (
+        <div className="md:hidden px-6 pb-4 flex flex-col gap-3 text-sm text-slate-300 bg-slate-950/95 border-b border-white/10">
+          <a href="#features" onClick={{() => setOpen(false)}} className="hover:text-amber-400">Features</a>
+          <a href="#about" onClick={{() => setOpen(false)}} className="hover:text-amber-400">About</a>
+          <a href="#contact" onClick={{() => setOpen(false)}} className="hover:text-amber-400">Contact</a>
+        </div>
+      )}}
     </nav>
   );
 }}
@@ -327,40 +302,45 @@ export default function {name}() {{
     <section className="py-16 px-6">
       <div className="max-w-7xl mx-auto">
         <h2 className="text-3xl font-bold text-white mb-4">{name}</h2>
-        <p className="text-gray-400">Content section</p>
+        <p className="text-slate-400">Structured module for {proj_name}.</p>
       </div>
     </section>
   );
 }}
 """
         elif path.endswith(".ts") and not path.endswith(".d.ts"):
-            fallback_content = "// auto-generated\nexport {};"
+            fallback_content = "export {};"
         elif path.endswith(".css"):
-            fallback_content = "/* auto-generated */"
+            fallback_content = "html { scroll-behavior: smooth; }"
         else:
-            fallback_content = f"// auto-generated: {path}"
+            fallback_content = f"// generated: {path}"
         return self._parse_json(
             prompt,
             f"Generate: {path}\nProject context:\n{context[:2000]}\nFiles already done:\n{done}",
-            {"path": path, "content": fallback_content, "language": "typescript"}
+            {"path": path, "content": fallback_content, "language": "typescript"},
         )
 
     def self_correct(self, error: str, buggy: Dict) -> Dict:
         return self._parse_json(
             "Fix the TypeScript/build error. Return ONLY valid JSON: {\"path\":\"...\",\"content\":\"...\",\"language\":\"...\"}",
             f"File: {buggy['path']}\nError:\n{error[:600]}\nBuggy content:\n{buggy.get('content','')[:1500]}",
-            buggy
+            buggy,
         )
 
     def generate_feature_agreement(self, idea: str, scoping: Dict, answers: Dict) -> Dict:
         result = self._parse_json(
             AGREEMENT_PROMPT,
             f"Project: {idea}\nScoping: {json.dumps(scoping)[:400]}\nAnswers: {json.dumps(answers)}",
-            self._default_agreement(idea)
+            self._default_agreement(idea),
         )
-        # Safety check: if Gemini used the raw prompt as project name, fix it
-        raw_name = result.get("project_name", "")
-        if raw_name.lower().startswith(("build", "make", "create", "design", "generate")) or len(raw_name) > 30:
+        raw_name = (result.get("project_name") or "").strip()
+        bad_tokens = ("clean, single", "semantic html5", "welcome to")
+        if (
+            not raw_name
+            or raw_name.lower().startswith(("build", "make", "create", "design", "generate"))
+            or any(b in raw_name.lower() for b in bad_tokens)
+            or len(raw_name) > 40
+        ):
             result["project_name"] = self._extract_project_name(idea)
         return result
 

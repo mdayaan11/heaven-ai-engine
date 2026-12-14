@@ -1,417 +1,347 @@
 """
-Heaven AI — Dynamic Page Builder
-Gemini generates CONTENT DATA (menu items, colors, descriptions).
-A hardcoded template renders the LAYOUT.
-Result: Custom content + bulletproof structure.
+Heaven AI — Dynamic Page Builder with Prompt Normalizer
+Normalizes raw prompts into clean structured briefs and renders high-contrast TSX.
 """
 from __future__ import annotations
 import json
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Gemini content prompt — asks for DATA not CODE
-# ─────────────────────────────────────────────────────────────────────────────
-CONTENT_PROMPT = """You are a world-class brand strategist and content writer.
+NORMALIZER_PROMPT = """You are a Prompt Normalizer and Content Strategist for web generation.
+Convert a raw user prompt into a clean, structured JSON brief.
 
-Given a project idea, generate CUSTOMIZED website content as JSON.
-Analyze the idea carefully — extract the exact theme, cuisine, industry, brand personality.
-
-RULES:
-- "tagline" must be specific to the project (NOT generic like "Build Something")
-- "description" must describe THIS specific business/project
-- "menu_items" or "features" must be relevant to the actual business type
-- "theme" colors must match the brand identity (warm golds for Indian food, deep greens for eco, etc.)
-- All text must feel premium and professional
-- If a person's name is mentioned, use it appropriately
+STRICT RULES:
+1. Never copy raw technical prompt instructions (like "Build a clean, responsive single-page website...") as the brand_name or headline.
+2. Never start hero_headline with "Welcome to" and never include trailing commas.
+3. Keep hero_headline punchy (4-8 words) and hero_subheadline to 1-2 clear sentences.
+4. Provide 3 high-value cards/highlights tailored to the actual subject (no fake stats like "12+ Years" or fake client names).
+5. Use high-contrast dark text (text-slate-950) on bright accent buttons so text is always readable.
 
 Respond ONLY in valid JSON — no markdown:
 {
-  "brand_name": "Short brand name (2-4 words)",
-  "tagline": "Catchy tagline specific to this project",
-  "description": "2-sentence description of this specific business",
-  "theme": {
-    "primary": "tailwind color like amber-500 or emerald-500",
-    "accent": "secondary color like orange-600 or teal-500",
-    "gradient_from": "hex like #1a0f0a",
-    "gradient_via": "hex like #0d1a0a",
-    "gradient_to": "hex like #0a0a0a"
-  },
-  "stats": [
-    {"value": "12+", "label": "Years"},
-    {"value": "50k+", "label": "Guests"},
-    {"value": "4.9", "label": "Rating"},
-    {"value": "100+", "label": "Menu Items"}
+  "brand_name": "Clean Brand or Entity Name",
+  "hero_headline": "Clear Value-Driven Headline",
+  "hero_subheadline": "Concise 1-2 sentence overview tailored to the request.",
+  "primary_cta": "Get Started",
+  "secondary_cta": "Explore Highlights",
+  "accent_hex": "#F59E0B",
+  "highlights": [
+    {"title": "Highlight One", "desc": "Concrete benefit or capability.", "tag": "Core"},
+    {"title": "Highlight Two", "desc": "Concrete benefit or capability.", "tag": "Design"},
+    {"title": "Highlight Three", "desc": "Concrete benefit or capability.", "tag": "Reliability"}
   ],
-  "items": [
-    {"name": "Item Name", "price": "$12.00", "desc": "Description", "cat": "category1"},
-    {"name": "Item 2", "price": "$15.00", "desc": "Description", "cat": "category2"}
+  "about_title": "How It Works",
+  "about_summary": "Clear explanation of the structure and workflow.",
+  "takeaways": [
+    "Responsive layout across mobile, tablet, and desktop with zero horizontal overflow",
+    "Semantic structure with clear visual hierarchy and accessible contrast",
+    "Interactive inquiry workflow with immediate client-side validation"
   ],
-  "categories": [
-    {"key": "all", "label": "✨ All"},
-    {"key": "category1", "label": "🍛 Category 1"},
-    {"key": "category2", "label": "🥘 Category 2"}
-  ],
-  "features": [
-    {"title": "Feature 1", "desc": "Why this business is special", "emoji": "🏆"},
-    {"title": "Feature 2", "desc": "Another unique selling point", "emoji": "✨"},
-    {"title": "Feature 3", "desc": "Third differentiator", "emoji": "🎯"}
-  ],
-  "reviews": [
-    {"name": "Reviewer", "text": "Review text", "stars": 5, "avatar": "👩"},
-    {"name": "Reviewer 2", "text": "Review text", "stars": 5, "avatar": "👨"}
-  ],
-  "contact": {
-    "address": "Street address",
-    "phone": "(555) 123-4567",
-    "hours": [
-      {"day": "Monday - Friday", "time": "11:00 AM - 10:00 PM"},
-      {"day": "Saturday - Sunday", "time": "10:00 AM - 11:00 PM"}
-    ]
-  },
-  "cta_button": "Reserve a Table",
-  "form_title": "Make a Reservation",
-  "form_success_emoji": "🎉",
-  "form_success_text": "Reservation confirmed!"
-}
-
-Generate 6-8 menu items across 2-3 categories. Make EVERYTHING specific to the project idea."""
+  "contact_title": "Send an Inquiry",
+  "contact_subtitle": "Share your details and requirements below."
+}"""
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Default content when Gemini fails
-# ─────────────────────────────────────────────────────────────────────────────
+def _clean_text(val: str, fallback: str) -> str:
+    if not isinstance(val, str):
+        return fallback
+    cleaned = re.sub(r"\s+", " ", val).strip(" ,")
+    if not cleaned or cleaned.lower().startswith("welcome to "):
+        return fallback
+    return cleaned
+
+
 def default_content(project_name: str, idea: str) -> Dict[str, Any]:
-    """Fallback content — still decent, but generic."""
+    clean_brand = _clean_text(project_name, "Aether Studio")
     return {
-        "brand_name": project_name,
-        "tagline": "Where Quality Meets Excellence",
-        "description": "A premium experience crafted with passion and attention to every detail.",
-        "theme": {
-            "primary": "purple-500",
-            "accent": "pink-600",
-            "gradient_from": "#0a0a0a",
-            "gradient_via": "#0d0d2b",
-            "gradient_to": "#0a0a0a",
-        },
-        "stats": [
-            {"value": "10+", "label": "Years"},
-            {"value": "50k+", "label": "Customers"},
-            {"value": "4.9", "label": "Rating"},
-            {"value": "24/7", "label": "Support"},
+        "brand_name": clean_brand,
+        "hero_headline": "Structured Interfaces Built for Clarity",
+        "hero_subheadline": "Responsive layouts, clear hierarchy, and interactive workflows designed for every screen size.",
+        "primary_cta": "Get Started",
+        "secondary_cta": "Learn More",
+        "accent_hex": "#F59E0B",
+        "highlights": [
+            {
+                "title": "Responsive Layout",
+                "desc": "Adapts cleanly across mobile, tablet, and desktop viewports with zero horizontal overflow.",
+                "tag": "Layout",
+            },
+            {
+                "title": "Clear Visual Hierarchy",
+                "desc": "Balanced typography, spacing, and high-contrast surfaces keep key actions easy to scan.",
+                "tag": "UI/UX",
+            },
+            {
+                "title": "Interactive Workflows",
+                "desc": "Mobile navigation toggles, smooth anchor scrolling, and validated forms ready out of the box.",
+                "tag": "Interactive",
+            },
         ],
-        "items": [],
-        "categories": [],
-        "features": [
-            {"title": "Premium Quality", "desc": "Every detail crafted to perfection.", "emoji": "✨"},
-            {"title": "Expert Team", "desc": "Passionate professionals at your service.", "emoji": "🏆"},
-            {"title": "Customer First", "desc": "Your satisfaction is our priority.", "emoji": "💎"},
+        "about_title": "How It Works",
+        "about_summary": f"{clean_brand} organizes information into focused sections so visitors can explore highlights and reach out without friction.",
+        "takeaways": [
+            "Clean navigation with mobile drawer toggle and smooth section anchors",
+            "Three-column highlight grid with subtle hover transitions and crisp spacing",
+            "Client-validated contact form with instant confirmation feedback",
         ],
-        "reviews": [
-            {"name": "Alex M.", "text": "Absolutely incredible experience. Will definitely come back!", "stars": 5, "avatar": "👨‍💼"},
-            {"name": "Sarah K.", "text": "The best in the city. Highly recommended to everyone.", "stars": 5, "avatar": "👩‍💻"},
-            {"name": "David R.", "text": "Outstanding quality and service. 10/10!", "stars": 5, "avatar": "🧑‍🍳"},
-        ],
-        "contact": {
-            "address": "123 Main Street, City Center",
-            "phone": "(555) 123-4567",
-            "hours": [
-                {"day": "Monday - Friday", "time": "9:00 AM - 9:00 PM"},
-                {"day": "Saturday - Sunday", "time": "10:00 AM - 10:00 PM"},
-            ],
-        },
-        "cta_button": "Get Started",
-        "form_title": "Get In Touch",
-        "form_success_emoji": "🚀",
-        "form_success_text": "Message sent! We'll get back to you soon.",
+        "contact_title": "Contact & Inquiry",
+        "contact_subtitle": "Send a note with your name, email, and project details.",
     }
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Render functions — build actual TSX from content data
-# ─────────────────────────────────────────────────────────────────────────────
-def render_restaurant_page(c: Dict[str, Any]) -> str:
-    """Render a restaurant/cafe/food page from content data."""
-    name = c.get("brand_name", "Restaurant")
-    tagline = c.get("tagline", "Authentic Dining Experience")
-    desc = c.get("description", "A premium dining experience.")
-    t = c.get("theme", {})
-    pri = t.get("primary", "amber-500")
-    acc = t.get("accent", "orange-600")
-    g_from = t.get("gradient_from", "#1a0f0a")
-    g_via = t.get("gradient_via", "#0d0d0d")
-    g_to = t.get("gradient_to", "#0a0a0a")
+def render_structured_page(c: Dict[str, Any]) -> str:
+    brand = _clean_text(c.get("brand_name", ""), "Aether Studio").replace("'", "\\'")
+    headline = _clean_text(c.get("hero_headline", ""), "Structured Interfaces Built for Clarity").replace("'", "\\'")
+    subheadline = _clean_text(
+        c.get("hero_subheadline", ""),
+        "Responsive layouts, clear hierarchy, and interactive workflows designed for every screen size.",
+    ).replace("'", "\\'")
+    primary_cta = _clean_text(c.get("primary_cta", ""), "Get Started").replace("'", "\\'")
+    secondary_cta = _clean_text(c.get("secondary_cta", ""), "Learn More").replace("'", "\\'")
+    accent = c.get("accent_hex", "#F59E0B")
+    if not isinstance(accent, str) or not re.match(r"^#[0-9A-Fa-f]{6}$", accent):
+        accent = "#F59E0B"
 
-    stats_jsx = ""
-    for s in c.get("stats", []):
-        stats_jsx += f"""
-            <div className="text-center">
-              <div className="text-3xl font-bold text-{pri}">{s['value']}</div>
-              <div className="text-xs text-gray-500 mt-1">{s['label']}</div>
-            </div>"""
-
-    items_json = json.dumps(c.get("items", []))
-    cats_json = json.dumps(c.get("categories", []))
-
-    features_jsx = ""
-    for f in c.get("features", []):
-        features_jsx += f"""
-              <div className="bg-white/[0.03] border border-white/[0.06] rounded-2xl p-8 hover:border-{pri}/30 hover:scale-[1.02] transition-all duration-300">
-                <div className="text-4xl mb-4">{f['emoji']}</div>
-                <h4 className="text-xl font-bold mb-3">{f['title']}</h4>
-                <p className="text-gray-500 leading-relaxed">{f['desc']}</p>
-              </div>"""
-
-    reviews_jsx = ""
-    for r in c.get("reviews", []):
-        stars_jsx = "".join([f'<Star key={{{j}}} className="w-4 h-4 fill-{pri} text-{pri}" />' for j in range(r.get("stars", 5))])
-        reviews_jsx += f"""
-              <div className="bg-white/[0.03] border border-white/[0.06] rounded-2xl p-6 hover:border-{pri}/20 transition-all duration-300">
-                <div className="flex gap-1 mb-3">{stars_jsx}</div>
-                <p className="text-gray-300 mb-4 italic text-sm leading-relaxed">&ldquo;{r['text']}&rdquo;</p>
-                <div className="flex items-center gap-2">
-                  <span className="text-2xl">{r['avatar']}</span>
-                  <span className="text-sm text-{pri} font-semibold">{r['name']}</span>
-                </div>
-              </div>"""
-
-    contact = c.get("contact", {})
-    hours_jsx = ""
-    for h in contact.get("hours", []):
-        hours_jsx += f"""
-                <div className="flex justify-between py-2 border-b border-white/[0.04] last:border-0">
-                  <span className="text-gray-400">{h['day']}</span>
-                  <span className="text-{pri} font-medium">{h['time']}</span>
-                </div>"""
-
-    cta = c.get("cta_button", "Reserve")
-    form_title = c.get("form_title", "Get In Touch")
-    form_emoji = c.get("form_success_emoji", "🎉")
-    form_text = c.get("form_success_text", "Success!")
+    highlights_json = json.dumps(c.get("highlights", [])[:3])
+    takeaways_json = json.dumps(c.get("takeaways", [])[:4])
+    about_title = _clean_text(c.get("about_title", ""), "How It Works").replace("'", "\\'")
+    about_summary = _clean_text(c.get("about_summary", ""), "").replace("'", "\\'")
+    contact_title = _clean_text(c.get("contact_title", ""), "Contact & Inquiry").replace("'", "\\'")
+    contact_subtitle = _clean_text(c.get("contact_subtitle", ""), "").replace("'", "\\'")
 
     return f"""'use client';
 
-import {{ useState }} from 'react';
-import {{ Star, ChevronRight, MapPin, Phone, Clock }} from 'lucide-react';
+import {{ FormEvent, useState }} from 'react';
+import {{ Menu, X, CheckCircle2, ArrowRight }} from 'lucide-react';
 
-const menuItems: any[] = {items_json};
-const categories: any[] = {cats_json};
+const HIGHLIGHTS = {highlights_json};
+const TAKEAWAYS = {takeaways_json};
 
 export default function Home() {{
-  const [tab, setTab] = useState('all');
-  const filtered = tab === 'all' ? menuItems : menuItems.filter((i: any) => i.cat === tab);
-  const [formSent, setFormSent] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [message, setMessage] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [submitted, setSubmitted] = useState(false);
+
+  const handleSubmit = (e: FormEvent) => {{
+    e.preventDefault();
+    if (!name.trim() || !email.includes('@') || !message.trim()) {{
+      setErrorMsg('Please enter your name, a valid email address, and a message.');
+      return;
+    }}
+    setErrorMsg('');
+    setSubmitted(true);
+  }};
 
   return (
-    <main className="min-h-screen bg-gradient-to-br from-[{g_from}] via-[{g_via}] to-[{g_to}] text-white">
-      {{/* Navbar */}}
-      <nav className="fixed top-0 w-full z-50 backdrop-blur-xl bg-black/40 border-b border-{pri}/20">
-        <div className="max-w-7xl mx-auto px-6 py-4 flex justify-between items-center">
-          <h1 className="text-2xl font-bold bg-gradient-to-r from-{pri} to-{acc} bg-clip-text text-transparent">
-            {name}
-          </h1>
-          <div className="hidden md:flex gap-8 text-sm text-gray-300">
-            {{['Menu', 'About', 'Reviews', 'Visit'].map(link => (
-              <a key={{link}} href={{`#${{link.toLowerCase()}}`}} className="hover:text-{pri} transition-colors duration-200">{{link}}</a>
-            ))}}
-          </div>
-          <a href="#visit" className="bg-gradient-to-r from-{pri} to-{acc} px-5 py-2 rounded-full text-sm font-semibold hover:scale-105 hover:shadow-lg hover:shadow-{pri}/25 transition-all text-white">
-            {cta}
+    <div className="min-h-screen overflow-x-hidden bg-slate-950 text-slate-100">
+      {{/* 1. Top Navigation Bar */}}
+      <header className="sticky top-0 z-50 backdrop-blur-md bg-slate-950/90 border-b border-slate-800">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+          <a href="#" className="text-lg font-bold tracking-tight text-white">
+            {brand}
           </a>
+          <nav className="hidden md:flex items-center gap-7 text-sm text-slate-300">
+            <a href="#about" className="hover:text-white transition-colors">About</a>
+            <a href="#highlights" className="hover:text-white transition-colors">Highlights</a>
+            <a href="#contact" className="hover:text-white transition-colors">Contact</a>
+          </nav>
+          <button
+            type="button"
+            onClick={{() => setMenuOpen(!menuOpen)}}
+            aria-label="Toggle navigation menu"
+            className="md:hidden p-2 rounded-lg text-slate-200 hover:bg-slate-800 transition-colors"
+          >
+            {{menuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}}
+          </button>
         </div>
-      </nav>
+        {{menuOpen && (
+          <div className="md:hidden px-4 pb-4 pt-2 flex flex-col gap-3 text-sm text-slate-300 bg-slate-950 border-b border-slate-800">
+            <a href="#about" onClick={{() => setMenuOpen(false)}} className="py-1 hover:text-white">About</a>
+            <a href="#highlights" onClick={{() => setMenuOpen(false)}} className="py-1 hover:text-white">Highlights</a>
+            <a href="#contact" onClick={{() => setMenuOpen(false)}} className="py-1 hover:text-white">Contact</a>
+          </div>
+        )}}
+      </header>
 
-      {{/* Hero */}}
-      <section className="relative pt-32 pb-28 px-6 overflow-hidden">
-        <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-{pri}/15 via-transparent to-transparent" />
-        <div className="absolute top-20 right-20 w-96 h-96 bg-{pri}/5 rounded-full blur-3xl" />
-        <div className="max-w-7xl mx-auto relative z-10">
-          <div className="max-w-3xl">
-            <div className="inline-flex items-center gap-2 bg-{pri}/10 border border-{pri}/20 rounded-full px-4 py-1.5 text-{pri} text-sm mb-6 animate-pulse">
-              <Star className="w-4 h-4 fill-current" /> Authentic Experience
-            </div>
-            <h2 className="text-6xl md:text-8xl font-black leading-[0.9] tracking-tight mb-6">
-              {tagline.split()[0] if tagline else 'Welcome'}
-              <span className="block bg-gradient-to-r from-{pri} via-{acc} to-{pri} bg-clip-text text-transparent">
-                {' '.join(tagline.split()[1:]) if tagline else 'to ' + name}
-              </span>
-            </h2>
-            <p className="text-xl text-gray-400 max-w-xl mb-8 leading-relaxed">
-              {desc}
+      <main>
+        {{/* 2. Hero Section */}}
+        <section className="py-20 sm:py-28 px-4 sm:px-6 border-b border-slate-900">
+          <div className="max-w-4xl mx-auto text-center">
+            <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight text-white leading-tight mb-6">
+              {headline}
+            </h1>
+            <p className="text-base sm:text-xl text-slate-300 max-w-2xl mx-auto leading-relaxed mb-10">
+              {subheadline}
             </p>
-            <div className="flex flex-wrap gap-4">
-              <a href="#menu" className="group bg-gradient-to-r from-{pri} to-{acc} px-8 py-3.5 rounded-full font-semibold text-lg hover:shadow-lg hover:shadow-{pri}/25 transition-all flex items-center gap-2 text-white">
-                Explore Menu <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <a
+                href="#contact"
+                style={{{{ backgroundColor: '{accent}' }}}}
+                className="inline-flex items-center gap-2 px-6 py-3 rounded-lg font-semibold text-slate-950 hover:opacity-90 transition-opacity"
+              >
+                {primary_cta} <ArrowRight className="w-4 h-4" />
               </a>
-              <a href="#visit" className="border border-gray-700 px-8 py-3.5 rounded-full font-semibold text-lg hover:bg-white/5 transition-all">
-                Find Us
+              <a
+                href="#highlights"
+                className="inline-flex items-center px-6 py-3 rounded-lg font-semibold text-slate-100 border border-slate-700 hover:bg-slate-900 transition-colors"
+              >
+                {secondary_cta}
               </a>
             </div>
           </div>
-          <div className="mt-16 grid grid-cols-4 gap-8 max-w-lg">
-            {stats_jsx}
-          </div>
-        </div>
-      </section>
+        </section>
 
-      {{/* Menu */}}
-      <section id="menu" className="py-24 px-6">
-        <div className="max-w-7xl mx-auto">
-          <h3 className="text-4xl font-bold mb-2">Our Menu</h3>
-          <p className="text-gray-500 mb-8">Crafted with love, served with passion</p>
-          <div className="flex gap-3 mb-10 flex-wrap">
-            {{categories.map((c: any) => (
-              <button key={{c.key}} onClick={{() => setTab(c.key)}}
-                className={{`px-6 py-2.5 rounded-full text-sm font-medium transition-all duration-200 ${{tab === c.key ? 'bg-{pri} text-black shadow-lg shadow-{pri}/25' : 'bg-white/5 text-gray-400 hover:bg-white/10'}}`}}>
-                {{c.label}}
-              </button>
-            ))}}
-          </div>
-          <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-5">
-            {{filtered.map((item: any, i: number) => (
-              <div key={{i}} className="group bg-white/[0.03] border border-white/[0.06] rounded-2xl p-6 hover:bg-white/[0.06] hover:border-{pri}/30 hover:scale-[1.02] transition-all duration-300 cursor-pointer">
-                <div className="flex justify-between items-start mb-3">
-                  <h4 className="text-lg font-semibold group-hover:text-{pri} transition-colors">{{item.name}}</h4>
-                  <span className="text-{pri} font-bold text-lg">{{item.price}}</span>
-                </div>
-                <p className="text-gray-500 text-sm leading-relaxed">{{item.desc}}</p>
-              </div>
-            ))}}
-          </div>
-        </div>
-      </section>
-
-      {{/* About */}}
-      <section id="about" className="py-24 px-6 bg-gradient-to-b from-transparent via-{pri}/5 to-transparent">
-        <div className="max-w-7xl mx-auto">
-          <h3 className="text-4xl font-bold mb-12 text-center">Why Choose Us</h3>
-          <div className="grid md:grid-cols-3 gap-8">
-            {features_jsx}
-          </div>
-        </div>
-      </section>
-
-      {{/* Reviews */}}
-      <section id="reviews" className="py-24 px-6">
-        <div className="max-w-7xl mx-auto">
-          <h3 className="text-4xl font-bold mb-3">What Our Guests Say</h3>
-          <p className="text-gray-500 mb-12">Join thousands of happy customers</p>
-          <div className="grid md:grid-cols-3 gap-6">
-            {reviews_jsx}
-          </div>
-        </div>
-      </section>
-
-      {{/* Contact */}}
-      <section id="visit" className="py-24 px-6 bg-gradient-to-t from-{pri}/10 to-transparent">
-        <div className="max-w-7xl mx-auto grid md:grid-cols-2 gap-12">
-          <div>
-            <h3 className="text-4xl font-bold mb-8">Visit Us</h3>
-            <div className="space-y-4 text-gray-400 mb-8">
-              <p className="flex items-center gap-3"><MapPin className="w-5 h-5 text-{pri} shrink-0" /> {contact.get('address', '123 Main St')}</p>
-              <p className="flex items-center gap-3"><Phone className="w-5 h-5 text-{pri} shrink-0" /> {contact.get('phone', '(555) 123-4567')}</p>
+        {{/* 3. 3-Card Highlights Grid */}}
+        <section id="highlights" className="py-20 px-4 sm:px-6">
+          <div className="max-w-6xl mx-auto">
+            <div className="mb-12">
+              <h2 className="text-2xl sm:text-4xl font-bold text-white mb-2">Key Highlights</h2>
+              <p className="text-slate-400">Core capabilities structured for speed, clarity, and responsiveness.</p>
             </div>
-            <div className="bg-white/[0.03] border border-white/[0.06] rounded-2xl p-6">
-              <h4 className="font-bold mb-4 flex items-center gap-2"><Clock className="w-5 h-5 text-{pri}" /> Opening Hours</h4>
-              {hours_jsx}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              {{HIGHLIGHTS.map((item: any, idx: number) => (
+                <article
+                  key={{idx}}
+                  className="rounded-2xl bg-slate-900/80 border border-slate-800 p-6 hover:border-slate-600 hover:-translate-y-1 transition-all duration-200"
+                >
+                  <span
+                    style={{{{ color: '{accent}' }}}}
+                    className="inline-block text-xs font-semibold uppercase tracking-wider mb-3"
+                  >
+                    {{item.tag || 'Highlight'}}
+                  </span>
+                  <h3 className="text-xl font-bold text-white mb-2">{{item.title}}</h3>
+                  <p className="text-sm text-slate-300 leading-relaxed">{{item.desc}}</p>
+                </article>
+              ))}}
             </div>
           </div>
-          <div className="bg-white/[0.03] border border-white/[0.06] rounded-2xl p-8">
-            <h4 className="text-xl font-bold mb-6">{form_title}</h4>
-            {{formSent ? (
-              <div className="text-center py-12">
-                <div className="text-5xl mb-4">{form_emoji}</div>
-                <h5 className="text-xl font-bold text-{pri} mb-2">{form_text}</h5>
-                <button onClick={{() => setFormSent(false)}} className="mt-4 text-sm text-{pri} underline">Make another</button>
+        </section>
+
+        {{/* 4. About / How It Works */}}
+        <section id="about" className="py-20 px-4 sm:px-6 bg-slate-900/40 border-y border-slate-900">
+          <div className="max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-10 items-start">
+            <div>
+              <h2 className="text-2xl sm:text-3xl font-bold text-white mb-4">{about_title}</h2>
+              <p className="text-slate-300 leading-relaxed">{about_summary}</p>
+            </div>
+            <ul className="space-y-3">
+              {{TAKEAWAYS.map((point: string, i: number) => (
+                <li key={{i}} className="flex items-start gap-3 text-sm text-slate-200 bg-slate-900/90 border border-slate-800 rounded-xl p-4">
+                  <CheckCircle2 style={{{{ color: '{accent}' }}}} className="w-5 h-5 shrink-0 mt-0.5" />
+                  <span>{{point}}</span>
+                </li>
+              ))}}
+            </ul>
+          </div>
+        </section>
+
+        {{/* 5. Contact / Inquiry Form */}}
+        <section id="contact" className="py-20 px-4 sm:px-6">
+          <div className="max-w-2xl mx-auto rounded-2xl bg-slate-900/80 border border-slate-800 p-6 sm:p-8">
+            <h2 className="text-2xl sm:text-3xl font-bold text-white mb-2">{contact_title}</h2>
+            <p className="text-sm text-slate-400 mb-6">{contact_subtitle}</p>
+            {{submitted ? (
+              <div className="rounded-xl bg-emerald-950/60 border border-emerald-700/60 p-6 text-emerald-200">
+                <p className="font-semibold mb-1">Inquiry received</p>
+                <p className="text-sm text-emerald-300/90">Thanks {{name}} — your message has been recorded.</p>
+                <button
+                  type="button"
+                  onClick={{() => {{ setSubmitted(false); setName(''); setEmail(''); setMessage(''); }}}}
+                  className="mt-4 text-xs underline text-emerald-200"
+                >
+                  Send another message
+                </button>
               </div>
             ) : (
-              <form className="space-y-4" onSubmit={{e => {{ e.preventDefault(); setFormSent(true); }}}}>
-                <input type="text" placeholder="Your Name" required className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:border-{pri} focus:outline-none focus:ring-1 focus:ring-{pri}/50 transition-all" />
-                <input type="email" placeholder="Email" required className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white placeholder-gray-600 focus:border-{pri} focus:outline-none focus:ring-1 focus:ring-{pri}/50 transition-all" />
-                <div className="grid grid-cols-2 gap-3">
-                  <input type="date" required className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white focus:border-{pri} focus:outline-none transition-all" />
-                  <select className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-gray-400 focus:border-{pri} focus:outline-none transition-all">
-                    <option>2 Guests</option><option>4 Guests</option><option>6 Guests</option><option>8+ Guests</option>
-                  </select>
+              <form onSubmit={{handleSubmit}} noValidate className="space-y-4">
+                {{errorMsg && (
+                  <p className="text-sm text-rose-300 bg-rose-950/50 border border-rose-800/60 rounded-lg px-4 py-2.5">
+                    {{errorMsg}}
+                  </p>
+                )}}
+                <div>
+                  <label className="block text-sm text-slate-300 mb-1.5">Name</label>
+                  <input
+                    type="text"
+                    value={{name}}
+                    onChange={{(e) => setName(e.target.value)}}
+                    placeholder="Your name"
+                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400"
+                  />
                 </div>
-                <button type="submit" className="w-full bg-gradient-to-r from-{pri} to-{acc} py-3.5 rounded-xl font-semibold hover:shadow-lg hover:shadow-{pri}/25 transition-all hover:scale-[1.01] text-white">
-                  {cta} ✨
+                <div>
+                  <label className="block text-sm text-slate-300 mb-1.5">Email</label>
+                  <input
+                    type="email"
+                    value={{email}}
+                    onChange={{(e) => setEmail(e.target.value)}}
+                    placeholder="you@example.com"
+                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm text-slate-300 mb-1.5">Message</label>
+                  <textarea
+                    rows={{4}}
+                    value={{message}}
+                    onChange={{(e) => setMessage(e.target.value)}}
+                    placeholder="How can we help?"
+                    className="w-full rounded-lg bg-slate-950 border border-slate-700 px-4 py-2.5 text-white placeholder-slate-500 focus:outline-none focus:border-slate-400"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  style={{{{ backgroundColor: '{accent}' }}}}
+                  className="w-full py-3 rounded-lg font-semibold text-slate-950 hover:opacity-90 transition-opacity"
+                >
+                  Submit Inquiry
                 </button>
               </form>
             )}}
           </div>
-        </div>
-      </section>
+        </section>
+      </main>
 
-      {{/* Footer */}}
-      <footer className="border-t border-white/[0.06] py-10 px-6">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
-          <span className="font-bold text-lg bg-gradient-to-r from-{pri} to-{acc} bg-clip-text text-transparent">{name}</span>
-          <div className="flex gap-8 text-sm text-gray-500">
-            {{['Menu', 'About', 'Reviews', 'Visit'].map(l => (
-              <a key={{l}} href={{`#${{l.toLowerCase()}}`}} className="hover:text-{pri} transition-colors">{{l}}</a>
-            ))}}
+      {{/* 6. Compact Footer */}}
+      <footer className="border-t border-slate-800 py-8 px-4 sm:px-6 text-sm text-slate-400">
+        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
+          <p>© 2026 {brand}. All rights reserved.</p>
+          <div className="flex items-center gap-6">
+            <a href="#about" className="hover:text-white transition-colors">About</a>
+            <a href="#highlights" className="hover:text-white transition-colors">Highlights</a>
+            <a href="#contact" className="hover:text-white transition-colors">Contact</a>
           </div>
-          <p className="text-gray-600 text-sm">© 2025 {name}. Built with <span className="text-{pri}">Heaven AI</span></p>
         </div>
       </footer>
-    </main>
+    </div>
   );
 }}
 """
 
 
-def render_portfolio_page(c: Dict[str, Any]) -> str:
-    """Render a portfolio page — delegates to page_templates for now."""
-    from agents.page_templates import _portfolio_page
-    return _portfolio_page(c.get("brand_name", "Portfolio"))
-
-
-def render_business_page(c: Dict[str, Any]) -> str:
-    """Render a business/SaaS page — delegates to page_templates for now."""
-    from agents.page_templates import _business_page
-    return _business_page(c.get("brand_name", "Business"))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Main entry point — called from build_runner
-# ─────────────────────────────────────────────────────────────────────────────
 def build_dynamic_page(
     project_type: str,
     project_name: str,
     raw_idea: str,
     llm_call: Any = None,
 ) -> str:
-    """Build a customized page.tsx using Gemini content + hardcoded layout.
-    
-    Args:
-        project_type: 'cafe', 'portfolio', 'business', etc.
-        project_name: Extracted brand name
-        raw_idea: User's original prompt
-        llm_call: Optional GeminiService._parse_json method
-    """
-    # 1. Try to get customized content from Gemini
     content = default_content(project_name, raw_idea)
     if llm_call:
         try:
-            content = llm_call(
-                CONTENT_PROMPT,
-                f"Project idea: {raw_idea}\nExtracted brand name: {project_name}\nProject type: {project_type}",
+            normalized = llm_call(
+                NORMALIZER_PROMPT,
+                f"Raw prompt: {raw_idea}\nCandidate name: {project_name}\nDetected type: {project_type}",
                 default_content(project_name, raw_idea),
             )
-            # Ensure brand_name is correct
-            if not content.get("brand_name") or len(content.get("brand_name", "")) > 30:
-                content["brand_name"] = project_name
+            if isinstance(normalized, dict):
+                content.update({k: v for k, v in normalized.items() if v is not None})
         except Exception:
             content = default_content(project_name, raw_idea)
 
-    content["brand_name"] = content.get("brand_name", project_name) or project_name
-
-    # 2. Render the page based on type
-    if project_type in ("cafe", "restaurant", "food", "bakery"):
-        return render_restaurant_page(content)
-    elif project_type == "portfolio":
-        return render_portfolio_page(content)
-    else:
-        return render_business_page(content)
+    content["brand_name"] = _clean_text(content.get("brand_name", ""), _clean_text(project_name, "Aether Studio"))
+    return render_structured_page(content)
