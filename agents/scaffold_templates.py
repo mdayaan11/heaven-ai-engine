@@ -9,64 +9,46 @@ from typing import Dict, List, Optional, Tuple
 
 from models.schemas import ApiEndpoint
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Known package registry — version-pinned, Vercel-compatible
-# ─────────────────────────────────────────────────────────────────────────────
 KNOWN_PACKAGES: Dict[str, str] = {
-    # 3D / Three.js
     "three": "^0.169.0",
     "@react-three/fiber": "^8.17.10",
     "@react-three/drei": "^9.117.3",
     "@react-three/postprocessing": "^2.16.0",
-    # Animation
     "framer-motion": "^11.12.0",
     "gsap": "^3.12.5",
     "lottie-react": "^2.4.0",
-    # UI Primitives
     "@radix-ui/react-dialog": "^1.1.3",
     "@radix-ui/react-dropdown-menu": "^2.1.3",
     "@radix-ui/react-tabs": "^1.1.2",
     "@radix-ui/react-toast": "^1.2.3",
     "@radix-ui/react-slot": "^1.1.1",
-    # Utilities
     "lucide-react": "^0.460.0",
     "clsx": "^2.1.1",
     "tailwind-merge": "^2.5.4",
     "class-variance-authority": "^0.7.1",
-    # Forms / Validation
     "zod": "^3.23.8",
     "react-hook-form": "^7.54.2",
     "@hookform/resolvers": "^3.9.1",
-    # Data fetching
     "axios": "^1.7.9",
     "swr": "^2.2.5",
     "@tanstack/react-query": "^5.62.7",
-    # Charts
     "recharts": "^2.13.3",
     "chart.js": "^4.4.7",
     "react-chartjs-2": "^5.2.0",
-    # Tables
     "@tanstack/react-table": "^8.20.5",
-    # Payments
     "stripe": "^17.4.0",
     "@stripe/react-stripe-js": "^3.1.1",
     "@stripe/stripe-js": "^5.3.0",
-    # Auth helpers
     "bcryptjs": "^2.4.3",
     "jsonwebtoken": "^9.0.2",
-    # Notifications
     "react-hot-toast": "^2.4.1",
     "sonner": "^1.7.1",
-    # Dates
     "date-fns": "^4.1.0",
     "dayjs": "^1.11.13",
-    # Upload
     "uploadthing": "^7.2.0",
     "@uploadthing/react": "^7.1.0",
-    # State
     "zustand": "^5.0.2",
     "jotai": "^2.10.3",
-    # Other
     "sharp": "^0.33.5",
     "nodemailer": "^6.9.16",
     "react-dropzone": "^14.3.0",
@@ -92,9 +74,55 @@ DEV_PACKAGES: Dict[str, str] = {
     "@tailwindcss/typography": "^0.5.15",
 }
 
+def _slug(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", (name or "heaven-app").strip().lower()).strip("-")
+    return cleaned or "heaven-app"
+
+def endpoint_to_route_path(path: str) -> str:
+    cleaned = "/" + "/".join(part for part in (path or "").strip("/").split("/") if part)
+    return "/" if cleaned == "/" else cleaned
+
+def is_valid_package_json(content: str) -> bool:
+    if not content or not content.strip():
+        return False
+    try:
+        data = json.loads(content)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    deps = data.get("dependencies")
+    return isinstance(deps, dict) and len(deps) > 0
+
+def is_valid_route_module(content: str) -> bool:
+    if not content or not content.strip():
+        return False
+    return bool(
+        re.search(
+            r"\bexport\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|default)\b|\bexport\s+default\b",
+            content,
+        )
+    )
+
+def is_valid_ts(content: str) -> bool:
+    if not content or not content.strip():
+        return False
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        return False
+    return stripped.count("{") == stripped.count("}")
+
+def is_valid_tsx(content: str) -> bool:
+    if not is_valid_ts(content):
+        return False
+    return bool(
+        re.search(
+            r"\bexport\s+(?:default\s+)?(?:function|const)\b|\breturn\s*\(\s*<",
+            content,
+        )
+    )
 
 def detect_imports(files: list) -> Tuple[Dict[str, str], Dict[str, str]]:
-    """Scan generated files for npm imports and return (deps, devDeps) dicts."""
     found_deps: Dict[str, str] = {}
     found_dev: Dict[str, str] = {}
     import_pattern = re.compile(
@@ -115,14 +143,10 @@ def detect_imports(files: list) -> Tuple[Dict[str, str], Dict[str, str]]:
                 found_dev[base] = DEV_PACKAGES[base]
     return found_deps, found_dev
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Package.json builder
-# ─────────────────────────────────────────────────────────────────────────────
 def package_json(
     project_name: str,
-    extra_deps: Dict[str, str] = None,
-    extra_dev: Dict[str, str] = None,
+    extra_deps: Optional[Dict[str, str]] = None,
+    extra_dev: Optional[Dict[str, str]] = None,
 ) -> str:
     deps = {
         "next": "15.5.16",
@@ -167,13 +191,9 @@ def package_json(
             },
             indent=2,
         )
-        + "\n"
+        + "\\n"
     )
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Config file templates
-# ─────────────────────────────────────────────────────────────────────────────
 def tailwind_config() -> str:
     return """import type { Config } from 'tailwindcss';
 
@@ -192,7 +212,6 @@ const config: Config = {
 export default config;
 """
 
-
 def postcss_config() -> str:
     return """module.exports = {
   plugins: {
@@ -201,7 +220,6 @@ def postcss_config() -> str:
   },
 };
 """
-
 
 def globals_css() -> str:
     return """@tailwind base;
@@ -224,7 +242,6 @@ body {
   min-height: 100vh;
 }
 """
-
 
 def tsconfig_json() -> str:
     return """{
@@ -250,7 +267,6 @@ def tsconfig_json() -> str:
 }
 """
 
-
 def next_config_ts() -> str:
     return """import type { NextConfig } from 'next';
 
@@ -263,9 +279,7 @@ const nextConfig: NextConfig = {
 export default nextConfig;
 """
 
-
 def middleware_ts() -> str:
-    """Edge-safe middleware — no next-auth import."""
     return """import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
@@ -278,9 +292,7 @@ export const config = {
 };
 """
 
-
 def auth_ts() -> str:
-    """Server-side auth config — never import in middleware."""
     return """// auth.ts — server-side only, do NOT import in middleware
 import NextAuth from 'next-auth';
 import CredentialsProvider from 'next-auth/providers/credentials';
@@ -306,9 +318,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
 });
 """
 
-
 def db_ts() -> str:
-    """Prisma client singleton — valid TypeScript, no JSX."""
     return """import { PrismaClient } from '@prisma/client';
 
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
@@ -320,9 +330,7 @@ if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = prisma;
 export default prisma;
 """
 
-
 def utils_ts() -> str:
-    """Shared utility helpers — always valid TypeScript."""
     return """import { type ClassValue, clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
@@ -341,13 +349,11 @@ export function formatCurrency(amount: number, currency = 'USD'): string {
 }
 
 export function slugify(text: string): string {
-  return text.toLowerCase().replace(/[^\\w\\s-]/g, '').replace(/[\\s_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return text.toLowerCase().replace(/[^\w\s-]/g, '').replace(/[\s_-]+/g, '-').replace(/^-+|-+$/g, '');
 }
 """
 
-
 def types_index_ts() -> str:
-    """Base type definitions — valid TypeScript, never JSX."""
     return """// Shared type definitions
 
 export interface User {
@@ -371,9 +377,7 @@ export interface PaginatedResponse<T> extends ApiResponse<T[]> {
 }
 """
 
-
 def layout_tsx(project_name: str = "Heaven App") -> str:
-    """Root layout — guaranteed to work with Tailwind + Google Fonts."""
     safe_name = project_name.replace('"', '\\"').replace("'", "\\'")
     return f"""import type {{ Metadata }} from 'next';
 import './globals.css';
@@ -398,9 +402,7 @@ export default function RootLayout({{
 }}
 """
 
-
 def prisma_schema() -> str:
-    """Valid Prisma schema — always correct syntax."""
     return """// This is your Prisma schema file
 generator client {
   provider = "prisma-client-js"
@@ -420,9 +422,7 @@ model User {
 }
 """
 
-
 def env_example() -> str:
-    """Standard .env.example — no Gemini needed."""
     return """# Database
 DATABASE_URL=postgresql://user:password@localhost:5432/mydb
 
@@ -433,9 +433,95 @@ NEXTAUTH_URL=http://localhost:3000
 # Add other env variables as needed
 """
 
+def readme_md(project_name: str = "Heaven App", description: str = "") -> str:
+    title = (project_name or "Heaven App").strip()
+    desc = (description or "Generated Next.js application built with Heaven AI Engine.").strip()
+    return f"""# {title}
+
+{desc}
+
+## Getting Started
+
+```bash
+npm install
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) in your browser.
+"""
+
+def route_handler(endpoint: ApiEndpoint | dict | str) -> str:
+    if isinstance(endpoint, str):
+        path = endpoint_to_route_path(endpoint)
+        method = "GET"
+        summary = f"Handler for {path}"
+    elif isinstance(endpoint, dict):
+        path = endpoint_to_route_path(str(endpoint.get("path") or "/api/health"))
+        method = str(endpoint.get("method") or "GET").upper()
+        summary = str(endpoint.get("summary") or endpoint.get("description") or f"{method} {path}")
+    else:
+        path = endpoint_to_route_path(getattr(endpoint, "path", "/api/health"))
+        method = str(getattr(endpoint, "method", "GET") or "GET").upper()
+        summary = str(getattr(endpoint, "summary", "") or getattr(endpoint, "description", "") or f"{method} {path}")
+
+    safe_summary = summary.replace("*/", "* /")
+    if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+        method = "GET"
+
+    if method == "GET":
+        return f"""import {{ NextRequest, NextResponse }} from 'next/server';
+
+/**
+ * {safe_summary}
+ */
+export async function GET(request: NextRequest) {{
+  try {{
+    const url = new URL(request.url);
+    const query = Object.fromEntries(url.searchParams.entries());
+    return NextResponse.json({{
+      ok: true,
+      route: '{path}',
+      query,
+      items: [],
+    }});
+  }} catch (error) {{
+    return NextResponse.json(
+      {{ ok: false, error: error instanceof Error ? error.message : 'Internal Server Error' }},
+      {{ status: 500 }}
+    );
+  }}
+}}
+"""
+
+    return f"""import {{ NextRequest, NextResponse }} from 'next/server';
+
+/**
+ * {safe_summary}
+ */
+export async function {method}(request: NextRequest) {{
+  try {{
+    let body: unknown = null;
+    try {{
+      body = await request.json();
+    }} catch {{
+      body = null;
+    }}
+    return NextResponse.json({{
+      ok: true,
+      route: '{path}',
+      method: '{method}',
+      data: body,
+    }}, {{ status: {201 if method == "POST" else 200} }});
+  }} catch (error) {{
+    return NextResponse.json(
+      {{ ok: false, error: error instanceof Error ? error.message : 'Internal Server Error' }},
+      {{ status: 500 }}
+    );
+  }}
+}}
+"""
 
 def fallback_page_tsx(project_name: str = "Epare Bangla") -> str:
-    """Clean fallback page when LLM generation falls back to scaffold."""
     safe = project_name.replace("'", "\\'").replace('"', '\\"')
     return f"""'use client';
 
@@ -553,4 +639,53 @@ export default function Home() {{
           {{sent ? (
             <div className="rounded-xl bg-emerald-950/60 border border-emerald-700/60 p-5 text-emerald-200 flex items-center gap-3">
               <CheckCircle2 className="w-5 h-5 shrink-0" />
-              <span
+              <span>Thanks, {{name}}. Your inquiry has been recorded.</span>
+            </div>
+          ) : (
+            <form onSubmit={{handleSubmit}} className="space-y-4">
+              <div>
+                <label className="block text-sm font-medium text-slate-300 mb-1">Name</label>
+                <input
+                  type="text"
+                  required
+                  value={{name}}
+                  onChange={{(e) => setName(e.target.value)}}
+                  placeholder="Your name"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-300 mb-1">Email</label>
+                <input
+                  type="email"
+                  required
+                  value={{email}}
+                  onChange={{(e) => setEmail(e.target.value)}}
+                  placeholder="you@example.com"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-300 mb-1">Message</label>
+                <textarea
+                  rows={{3}}
+                  value={{note}}
+                  onChange={{(e) => setNote(e.target.value)}}
+                  placeholder="Share details or questions..."
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-4 py-2.5 text-sm text-white focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              <button
+                type="submit"
+                className="w-full bg-amber-400 text-slate-950 py-3 rounded-xl font-semibold hover:bg-amber-300 transition-colors"
+              >
+                Send Inquiry
+              </button>
+            </form>
+          )}}
+        </div>
+      </section>
+    </main>
+  );
+}}
+"""
