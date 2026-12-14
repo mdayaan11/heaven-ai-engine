@@ -191,7 +191,7 @@ def package_json(
             },
             indent=2,
         )
-        + "\\n"
+        + "\n"
     )
 
 def tailwind_config() -> str:
