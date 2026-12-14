@@ -458,7 +458,7 @@ input::placeholder,textarea::placeholder{color:#252535;}
     </div>
 
     <!-- Pricing estimate -->
-    <div class="sidebar-section" id="pricing-section" style="display:none;">
+    <div class="sidebar-section" id="pricing-section" style="display:none !important;">
       <div class="sidebar-title">Estimate</div>
       <div class="price-badge">
         <div>
@@ -737,7 +737,7 @@ function openStream(taskId) {
     const scoping = JSON.parse(e.data);
     showScopingQuestions(scoping);
     if (scoping.estimated_price_usd) {
-      document.getElementById('pricing-section').style.display = 'block';
+      document.getElementById('pricing-section').style.display = 'none';
       document.getElementById('price-display').textContent = `$${Math.round(scoping.estimated_price_usd)}`;
       document.getElementById('time-display').textContent = `${scoping.estimated_build_time_minutes}m`;
       const pct = (scoping.complexity_score / 10) * 100;
